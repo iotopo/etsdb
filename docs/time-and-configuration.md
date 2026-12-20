@@ -6,7 +6,7 @@ This page covers initialization, configuration, precision, time zones, and loggi
 
 ## Initialization, precision, and logging
 
-`Create(path, Options)` creates an empty Store and returns `ErrAlreadyExists` if it exists. `Open(path, Options)` opens an existing Store; `OpenOrCreate(path, Options)` creates it if needed. The Store root directly contains the files of its single Badger instance. The current disk format is v9 and backup format v4. Data in different format versions requires migration. Check `etsdb.StorageFormatVersion()` in the current build and the backup manifest for format versions.
+`Create(path, Options)` creates an empty Store and returns `ErrAlreadyExists` if it exists. `Open(path, Options)` opens an existing Store; `OpenOrCreate(path, Options)` creates it if needed. The Store root directly contains the files of its single Badger instance. The current disk format is v9 and backup format v4. Built-in identity metadata has its own version and does not change either format. Other disk formats require migration. Check `etsdb.StorageFormatVersion()` and the backup manifest for format versions.
 
 ```go
 db, err := engine.CreateDatabase(ctx, "factory", databaseOptions)

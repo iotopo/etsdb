@@ -42,6 +42,14 @@ Zero selects the defaults shown above; negative values return configuration erro
 
 Each request resolves the current Database, supporting same-name recreation and Store replication generation changes. When replication roles block business access, reads, writes, and health checks return 503. Health is not an independent process-liveness probe. The business API does not forward requests to the primary.
 
+## Built-in identity management
+
+Set `UseBuiltinAuth: true` to select optional Store-backed users and roles. The default remains host-controlled authentication. Built-in mode cannot be combined with `Principal` or `Authorize`; conflicting configuration returns an error. Selecting this provider does not initialize identities. Standalone `etsdb serve` always selects it. New Stores permit anonymous business requests and first-administrator initialization through `POST /auth/initialize`; other identity management requires an authenticated administrator.
+
+`GET /capabilities` reports `user_management.builtin` and `authentication.provider`; built-in mode also reports `authentication.required`. `GET /permissions` reports the caller's actions. Show user management only when the capability is true and actions includes `auth.users.read`. Management routes are absent in host mode. A 404 capability response indicates an unsupported endpoint; other failures should be surfaced. These requests follow the configured authentication policy.
+
+Built-in routes cover `POST /auth/initialize` (JSON `{name}`, 201 `{user,token,secret}`, only before initialization), `GET /auth/me`, user listing/creation at `/auth/users`, user detail/update/deletion at `/auth/users/{user}`, grant replacement at `/auth/users/{user}/grants`, and Token listing/creation/revocation beneath `/auth/users/{user}/tokens`. User updates and deletion require the current version; conflicts return409. Token creation returns plaintext only once. See [identity management](auth.md) for payloads, permissions and persistence.
+
 ## Routes
 
 All paths use the `/etsdb/api/v1/` prefix. `D` means `databases/{database}`.

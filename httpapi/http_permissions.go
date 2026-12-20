@@ -13,9 +13,12 @@ func (h *storeHTTPHandler) permissions(w http.ResponseWriter, r *http.Request) e
 	case table != "":
 		actions = []string{"data.read", "data.write", "data.delete", "maintenance.truncate"}
 	case database != "":
-		actions = []string{"database.read", "database.create", "database.configure", "database.drop", "database.stats", "database.backup", "database.restore", "data.read", "maintenance.truncate", "maintenance.compact"}
+		actions = []string{"database.read", "database.create", "database.configure", "database.drop", "database.stats", "database.backup", "database.restore", "data.read", "data.write", "data.delete", "maintenance.truncate", "maintenance.compact"}
 	default:
 		actions = []string{"health.read", "database.list", "store.stats", "monitoring.read", "monitoring.configure"}
+		if h.identity != nil {
+			actions = append(actions, "auth.users.read", "auth.users.manage", "auth.tokens.manage")
+		}
 	}
 	out := make([]string, 0, len(actions))
 	for _, action := range actions {

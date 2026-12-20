@@ -6,7 +6,7 @@
 
 ## 初始化、精度和日志
 
-`Create(path, Options)` 创建空 Store，已存在返回 `ErrAlreadyExists`。`Open(path, Options)` 只打开已有 Store；`OpenOrCreate(path, Options)` 不存在时创建。Store 根目录直接存放唯一 Badger 的文件。当前磁盘格式为 v9，备份格式为 v4。不同格式版本的数据需要迁移；格式版本以当前构建的 `etsdb.StorageFormatVersion()` 和备份清单为准。
+`Create(path, Options)` 创建空 Store，已存在返回 `ErrAlreadyExists`。`Open(path, Options)` 只打开已有 Store；`OpenOrCreate(path, Options)` 不存在时创建。Store 根目录直接存放唯一 Badger 的文件。当前磁盘格式为 v9，备份格式为 v4。内置身份元数据使用独立版本，不改变磁盘或备份格式。其他磁盘格式需要迁移；格式版本以 `etsdb.StorageFormatVersion()` 和备份清单为准。
 
 ```go
 db, err := engine.CreateDatabase(ctx, "factory", databaseOptions)

@@ -8,13 +8,14 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/iotopo/etsdb"
 )
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if e := run(ctx, os.Args[1:], os.Stdout); e != nil {
 		fmt.Fprintln(os.Stderr, e)
@@ -23,10 +24,18 @@ func main() {
 }
 func run(ctx context.Context, args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: etsdb backup|restore; backup inspect|verify <path>")
+		return fmt.Errorf("usage: etsdb serve|backup|restore|token|auth|version; backup inspect|verify <path>; token generate; auth init|status|recover-admin")
 	}
 	printInfo := func(v any) error { enc := json.NewEncoder(out); enc.SetIndent("", "  "); return enc.Encode(v) }
 	switch args[0] {
+	case "version", "--version":
+		return runVersion(args[1:], out)
+	case "auth":
+		return runAuth(ctx, args[1:], out)
+	case "token":
+		return runToken(args[1:], out)
+	case "serve":
+		return runServe(ctx, args[1:], out)
 	case "backup":
 		if len(args) > 1 && (args[1] == "inspect" || args[1] == "verify") {
 			if len(args) != 3 {

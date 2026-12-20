@@ -42,6 +42,14 @@ mux.Handle(httpapi.PathPrefix, handler)
 
 每次请求解析当前 Database，支持同名库删除重建及 Store 的复制代际切换。被复制角色阻断业务访问时，读写与健康检查都返回 503；健康检查不是独立的进程存活探针。业务 API 不自动把请求转发到主库。
 
+## 内置用户管理
+
+通过 `UseBuiltinAuth: true` 可选接入 Store 内置用户和角色，默认仍由宿主管理认证。内置模式与 `Principal`、`Authorize` 互斥，混用返回配置错误。该选项不自动初始化账号。独立 `etsdb serve` 始终接入内置管理；新 Store 允许匿名业务访问，并可通过 `POST /auth/initialize` 匿名创建首个管理员；其他用户管理需要管理员认证。
+
+`GET /capabilities` 返回 `user_management.builtin` 和 `authentication.provider`；内置模式还包含 `authentication.required`。`GET /permissions` 返回当前调用方动作。Studio 同时检查内置能力和 `auth.users.read` 才显示菜单；宿主模式不注册内置管理路由。能力接口返回404时按服务不支持该接口处理，其他错误应提示。能力接口遵循所选认证策略。
+
+管理接口包括 `POST /auth/initialize`（请求 `{name}`，201 返回 `{user,token,secret}`，仅允许首次初始化）、`GET /auth/me`、`/auth/users` 用户列表和创建、`/auth/users/{user}` 详情与更新删除、`/auth/users/{user}/grants` 替换授权，以及 `/auth/users/{user}/tokens` 下的 Token 创建、列表和撤销。用户更新删除须携带当前 version，冲突返回409；Token 明文只在创建时返回一次。完整请求、权限和持久化行为见[内置用户和权限管理](auth.zh-CN.md)。
+
 ## 路由
 
 以下路径均以 `/etsdb/api/v1/` 开头，`D` 表示 `databases/{database}`。

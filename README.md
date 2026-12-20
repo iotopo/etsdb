@@ -187,11 +187,26 @@ Omitting Tags queries all series in the table; results remain grouped by series.
 
 ### Serve an HTTP API
 
-Run the example from the repository root:
+Prebuilt archives are published to GitHub Releases for Windows, Linux and macOS
+(darwin), with amd64 and arm64 variants and SHA-256 checksums. Pushing a tag
+automatically tests, builds and publishes that version. Use `etsdb version`
+or `etsdb --version` to inspect the tag, commit and build time. See the
+[CLI guide](cmd/etsdb/README.md) for downloads and release instructions.
+
+Build the standalone program and start it from the repository root:
 
 ```sh
-go run ./examples/httpserver -precision ms -data-dir ./data/http -addr :8080
+go build -o etsdb ./cmd/etsdb
+./etsdb serve --data-dir ./data/etsdb --addr 127.0.0.1:8381
 ```
+
+On Windows, use `etsdb.exe` as the build output and run `.\etsdb.exe serve`. For development, run `go run ./cmd/etsdb serve` directly.
+
+`serve` opens or creates the Store directory. Defaults are `--data-dir ./data/etsdb`, `--addr 127.0.0.1:8381`, and `--shutdown-timeout 30s`. Use `etsdb serve --help` for all flags. Create logical databases through the HTTP API; startup does not create a user database. Check health at `GET http://127.0.0.1:8381/etsdb/api/v1/health`.
+
+`serve` always uses built-in Store-backed identities. New Stores allow anonymous business access. Connect anonymously in Studio and create the first administrator to enable Bearer authentication; Studio displays the one-time Token and uses it for the current session. You can also initialize locally with `etsdb auth init --data-dir ./data/etsdb --name admin`. Authentication state is persisted in the Store. Manage users, roles and multiple Tokens in Studio without restarting. Embedded applications opt in with `httpapi.Options.UseBuiltinAuth`; custom callbacks remain supported by default. See [identity management](docs/auth.md) and the [CLI guide](cmd/etsdb/README.md). Identity metadata has its own version; enabling it preserves storage format v9.
+
+On interrupt or SIGTERM, the server stops accepting connections, waits up to `--shutdown-timeout` for HTTP requests, then closes the Store. This timeout applies to HTTP shutdown, not storage cleanup. The standalone service does not provide TLS; use an HTTPS reverse proxy for remote access. The existing `backup` and `restore` commands remain available; offline commands require the service using that data directory to be stopped.
 
 To integrate with your own Go service, create a handler with `httpapi.NewHandler(store, httpapi.Options{})` and mount it at `httpapi.PathPrefix` (`/etsdb/api/v1/`). The API supports database creation, writes, batch writes, queries, counts, deletion, and schema operations. Your application manages the listener, TLS, authentication, and authorization.
 

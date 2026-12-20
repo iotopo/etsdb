@@ -17,6 +17,11 @@ func EmptyForReplication(ctx context.Context, s *Store) (bool, error) {
 		return false, err
 	}
 	defer read.Close()
+	if _, err := read.tx.Get(authMetadataKey); err == nil {
+		return false, nil
+	} else if err != badger.ErrKeyNotFound {
+		return false, err
+	}
 	opts := badger.DefaultIteratorOptions
 	opts.Prefix = []byte{3}
 	it := read.tx.NewIterator(opts)

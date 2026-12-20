@@ -1,5 +1,6 @@
 bin/
 data/
+/dist/
 /scripts/__pycache__
 
 # Test-generated benchmark data and local report runs. Keep curated Markdown reports.

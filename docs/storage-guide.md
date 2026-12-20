@@ -66,7 +66,7 @@ The Store does not allocate as a proportion of total machine memory or change pr
 
 ## Columnar compression and maintenance
 
-The current storage format is v9, compatible with v9 directories predating this API extension, but not older development formats. All metadata, deltas, and compressed blocks reside in Badger; there is no separate block-file engine.
+The current storage format is v9, compatible with existing v9 directories but not earlier development formats. Built-in identities have an independent metadata version and do not change the Store format. `StorageFormatVersion()` remains 9. All metadata, deltas, and compressed blocks reside in Badger; there is no separate block-file engine. See [identity management](auth.md) for identity persistence and backup behavior.
 
 `WriteBatch` sorts and encodes records within each series/compression window into immutable columnar delta blocks, committing them with indexes and window manifests in one transaction. Single-record writes still use full-row deltas. Queries merge batch deltas, single-row deltas, and compressed column blocks by revision. Background compaction merges by `Series + CompressionWindow` into immutable column blocks. `DatabaseOptions.CompressionWindow` is persisted on first creation, defaults to one hour, and must be a positive integer multiple of the precision. Windows align to the epoch without clipping at partition boundaries. `CompressionWindow()` returns the persisted duration.
 

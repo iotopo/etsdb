@@ -18,6 +18,7 @@ import (
 	"github.com/dgraph-io/badger/v4"
 	"github.com/iotopo/etsdb"
 	"github.com/iotopo/etsdb/internal/engine"
+	"github.com/iotopo/etsdb/internal/identity"
 )
 
 // PathPrefix is the fixed, versioned prefix for the native ETSDB API,
@@ -25,8 +26,13 @@ import (
 const PathPrefix = "/etsdb/api/v1/"
 
 // Options bounds the resources used by a handler. Zero selects the default.
-// Hosts own identity storage, authorization, TLS, concurrency limits and timeouts.
+// Hosts own TLS, concurrency limits and timeouts. Identity storage and
+// authorization are host-controlled unless UseBuiltinAuth is selected.
 type Options struct {
+	// UseBuiltinAuth enables Store-backed identities and user management.
+	// It is mutually exclusive with Principal and Authorize. Zero preserves
+	// host-controlled authentication and does not expose user management routes.
+	UseBuiltinAuth        bool
 	MaxRequestBytes       int64         // Default: 8 MiB, including trailing whitespace.
 	MaxRestoreBytes       int64         // Default: 1 GiB, for native backup uploads.
 	MaxJSONResponseBytes  int64         // Default: 32 MiB; does not limit NDJSON results.
@@ -59,6 +65,7 @@ type storeHTTPHandler struct {
 	store       *engine.Store
 	opts        Options
 	mux         *http.ServeMux
+	identity    *identity.Manager
 }
 
 type httpEndpoint func(http.ResponseWriter, *http.Request) error
@@ -66,8 +73,11 @@ type httpEndpoint func(http.ResponseWriter, *http.Request) error
 // NewHandler constructs the native HTTP API without starting a server.
 // Pass a Store opened by ETSDB. The Store must outlive the handler.
 // Zero limits select the defaults. A nil Principal callback leaves
-// requests unauthenticated.
+// requests unauthenticated unless UseBuiltinAuth is selected.
 func NewHandler(s etsdb.Store, opts Options) (http.Handler, error) {
+	if opts.UseBuiltinAuth && (opts.Principal != nil || opts.Authorize != nil) {
+		return nil, invalidArgumentf("UseBuiltinAuth cannot be combined with Principal or Authorize")
+	}
 	if opts.MaxRequestBytes < 0 || opts.MaxRestoreBytes < 0 || opts.MaxJSONResponseBytes < 0 || opts.StreamChunkRows < 0 ||
 		opts.BackupChainRetention < 0 || opts.MaxBackupScratchBytes < 0 {
 		return nil, invalidArgumentf("HTTP limits must not be negative")
@@ -92,6 +102,16 @@ func NewHandler(s etsdb.Store, opts Options) (http.Handler, error) {
 		opts.BackupChainRetention = 48 * time.Hour
 	}
 	h := &storeHTTPHandler{store: store, opts: opts, mux: http.NewServeMux()}
+	if opts.UseBuiltinAuth {
+		var err error
+		h.identity, err = identity.Open(s)
+		if err != nil {
+			return nil, err
+		}
+		if _, err = h.identity.Required(context.Background()); err != nil && !errors.Is(err, etsdb.ErrReplicaAccess) {
+			return nil, err
+		}
+	}
 	stagingDir, err := stagingRoot()
 	if err != nil {
 		return nil, err
@@ -100,7 +120,7 @@ func NewHandler(s etsdb.Store, opts Options) (http.Handler, error) {
 		return nil, err
 	}
 	h.stagingDir = stagingDir
-	if opts.Authorize != nil {
+	if opts.Authorize != nil || opts.UseBuiltinAuth {
 		var key [32]byte
 		rand.Read(key[:])
 		block, err := aes.NewCipher(key[:])
@@ -113,6 +133,10 @@ func NewHandler(s etsdb.Store, opts Options) (http.Handler, error) {
 		}
 	}
 	h.route("health", map[string]httpEndpoint{"GET": h.health})
+	h.route("capabilities", map[string]httpEndpoint{"GET": h.capabilities})
+	if opts.UseBuiltinAuth {
+		h.registerIdentityRoutes()
+	}
 	h.route("databases", map[string]httpEndpoint{"GET": h.listDatabases, "POST": h.createDatabase})
 	db := "databases/{database}"
 	h.route(db, map[string]httpEndpoint{"GET": h.getDatabase, "PATCH": h.patchDatabase, "DELETE": h.dropDatabase})
@@ -153,6 +177,9 @@ func (h *storeHTTPHandler) route(path string, methods map[string]httpEndpoint) {
 	}
 	slices.Sort(allowed)
 	h.mux.HandleFunc(PathPrefix+path, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(path, "auth/") {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		fn := methods[r.Method]
 		if fn == nil {
 			w.Header().Set("Allow", strings.Join(allowed, ", "))
@@ -173,6 +200,30 @@ func (h *storeHTTPHandler) route(path string, methods map[string]httpEndpoint) {
 func (h *storeHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var principal any
 	authenticated := true
+	if h.identity != nil {
+		var secret string
+		headers := r.Header.Values("Authorization")
+		if len(headers) == 1 {
+			fields := strings.Fields(headers[0])
+			if len(fields) == 2 && strings.EqualFold(fields[0], "Bearer") {
+				secret = fields[1]
+			}
+		}
+		subject, err := h.identity.Authenticate(r.Context(), secret)
+		if err != nil {
+			w.Header().Set("Cache-Control", "no-store")
+			if errors.Is(err, identity.ErrUnauthorized) {
+				w.Header().Set("WWW-Authenticate", "Bearer")
+				httpWriteAPIError(w, 401, "unauthorized", "valid Bearer token required")
+			} else {
+				httpWriteAPIError(w, 503, "unavailable", "identity service unavailable")
+			}
+			return
+		}
+		if subject != nil {
+			principal = subject
+		}
+	}
 	if h.opts.Principal != nil {
 		principal, authenticated = h.opts.Principal(r)
 	}
@@ -196,6 +247,13 @@ func requestPrincipal(r *http.Request) any { return r.Context().Value(principalC
 var errHTTPForbidden = errors.New("permission denied")
 
 func (h *storeHTTPHandler) allowed(r *http.Request, p Permission) bool {
+	if h.identity != nil {
+		subject, _ := requestPrincipal(r).(*identity.Subject)
+		if strings.HasPrefix(p.Action, "auth.") {
+			return subject != nil && (p.Action == "auth.self.read" || subject.User.Allowed(p.Action, p.Database))
+		}
+		return subject == nil || subject.User.Allowed(p.Action, p.Database)
+	}
 	return h.opts.Authorize == nil || h.opts.Authorize(r, requestPrincipal(r), p)
 }
 
@@ -209,6 +267,18 @@ func (h *storeHTTPHandler) requireTable(r *http.Request, action, table string) e
 func httpPermission(r *http.Request, pattern string) Permission {
 	p := Permission{Database: r.PathValue("database"), Table: r.PathValue("table")}
 	switch {
+	case pattern == PathPrefix+"capabilities":
+	case pattern == PathPrefix+"auth/initialize":
+		// Initialization atomically rejects an already initialized Store.
+	case pattern == PathPrefix+"auth/me":
+		p.Action = "auth.self.read"
+	case strings.HasSuffix(pattern, "/tokens"), strings.HasSuffix(pattern, "/tokens/{token}"):
+		p.Action = "auth.tokens.manage"
+	case strings.HasPrefix(pattern, PathPrefix+"auth/users"):
+		p.Action = "auth.users.manage"
+		if r.Method == http.MethodGet {
+			p.Action = "auth.users.read"
+		}
 	case pattern == PathPrefix+"permissions":
 		// The result is derived from the caller's own policy.
 	case pattern == PathPrefix+"stats":
@@ -344,6 +414,14 @@ type httpErrorDetail struct {
 func httpClassifyError(err error) (int, string) {
 	var tooLarge *http.MaxBytesError
 	switch {
+	case errors.Is(err, identity.ErrUnauthorized):
+		return http.StatusUnauthorized, "unauthorized"
+	case errors.Is(err, identity.ErrForbidden):
+		return http.StatusForbidden, "forbidden"
+	case errors.Is(err, identity.ErrConflict), errors.Is(err, identity.ErrLastAdmin):
+		return http.StatusConflict, "identity_conflict"
+	case errors.Is(err, identity.ErrCorrupt):
+		return http.StatusServiceUnavailable, "unavailable"
 	case errors.Is(err, errHTTPForbidden):
 		return http.StatusForbidden, "forbidden"
 	case errors.Is(err, etsdb.ErrBackupScratchLimit):
