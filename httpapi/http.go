@@ -133,13 +133,16 @@ func NewHandler(s etsdb.Store, opts Options) (http.Handler, error) {
 	h.route(db+"/compact", map[string]httpEndpoint{"POST": h.compact})
 	h.route(db+"/compact/{task}", map[string]httpEndpoint{"GET": h.compactStatus})
 	h.route(db+"/backup", map[string]httpEndpoint{"GET": h.backup})
-	h.route(db+"/backups", map[string]httpEndpoint{"POST": h.startBackup})
+	h.route(db+"/backups", map[string]httpEndpoint{"GET": h.listBackups, "POST": h.startBackup})
 	h.route(db+"/backups/{backup_id}", map[string]httpEndpoint{"GET": h.backupStatus})
 	h.route(db+"/backups/{backup_id}/file", map[string]httpEndpoint{"GET": h.backupFile, "HEAD": h.backupFile})
 	h.route(db+"/restore", map[string]httpEndpoint{"POST": h.restore})
 	h.route(db+"/restore/uploads", map[string]httpEndpoint{"POST": h.startRestoreUpload})
 	h.route(db+"/restore/uploads/{upload_id}", map[string]httpEndpoint{"HEAD": h.withRestoreUpload(restoreUploadStatus), "PATCH": h.withRestoreUpload(appendRestoreUpload), "DELETE": h.withRestoreUpload(h.cancelRestoreUpload)})
 	h.route(db+"/restore/uploads/{upload_id}/complete", map[string]httpEndpoint{"POST": h.withRestoreUpload(h.finishRestoreUpload)})
+	if err := h.recoverBackups(); err != nil {
+		return nil, err
+	}
 	return h, nil
 }
 

@@ -83,7 +83,11 @@ func (h *storeHTTPHandler) stageWithCleanup() (string, func(retry bool) error, e
 	if lease == nil {
 		return "", nil, errors.New("temporary transfer directory is locked")
 	}
-	return dir, func(retry bool) error {
+	return dir, stageCleanup(dir, lease), nil
+}
+
+func stageCleanup(dir string, lease *os.File) func(bool) error {
+	return func(retry bool) error {
 		if lease != nil {
 			err := removeStageFiles(dir)
 			if err != nil && retry {
@@ -96,7 +100,7 @@ func (h *storeHTTPHandler) stageWithCleanup() (string, func(retry bool) error, e
 			}
 		}
 		return os.RemoveAll(dir)
-	}, nil
+	}
 }
 
 func removeStage(dir string, lease *os.File) error {

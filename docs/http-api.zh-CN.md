@@ -83,6 +83,7 @@ Database、Table 名称区分大小写，按单个 URL 路径段编码。例如�
 | `GET /D/compact/{task}` | 200，返回任务状态 | `maintenance.compact` |
 | `GET /D/backup` | 200，下载单库原生备份文件 | `database.backup` |
 | `POST /D/backups` | 202，启动全量或增量备份并返回 `backup_id`，`Location` 指向任务状态 | `database.backup` |
+| `GET /D/backups` | 200，返回 `{"backups":[...]}`，按创建时间倒序列出当前库实例未过期的任务 | `database.backup` |
 | `GET /D/backups/{backup_id}` | 200，读取任务状态 | `database.backup` |
 | `GET /D/backups/{backup_id}/file` | 200 下载完整文件，206 下载指定字节范围 | `database.backup` |
 | `HEAD /D/backups/{backup_id}/file` | 200，读取文件长度和 `ETag` | `database.backup` |
@@ -105,7 +106,11 @@ Database、Table 名称区分大小写，按单个 URL 路径段编码。例如�
 
 异步备份的创建请求留空或提交 `{"kind":"full"}` 即可创建兼容旧版的全量备份。提交 `{"kind":"full","chainable":true}` 创建可作为增量基线的全量备份，响应会回显 `chainable: true`。提交 `{"kind":"incremental","base_backup_id":"<前一段备份 ID>"}` 创建增量备份。轮询 `Location`，状态为 `running`、`succeeded` 或 `failed`。成功时响应包含 `size_bytes`、`download` 和 `expires_at`，失败时包含 `error_code`。增量任务回显 `base_backup_id`。该 ID 可以指向已启用 `chainable` 的全量备份或已有增量备份，且同一源库实例的整条链都必须已成功并仍在服务端保留。请下载并保存整条链中的文件。下载使用同一份文件，续传请求可携带 `Range: bytes=<已保存字节数>-` 和之前取得的 `If-Range: <ETag>`。收到 206 时追加文件，收到 200 时从头写入。
 
-每个 handler 同时运行一个异步备份任务，最长运行一小时。普通全量备份最多保留八份，保留一小时。可作为增量基线的全量备份和增量备份共最多保留 128 份，默认每份从成功完成起保留 48 小时，通过 `Options.BackupChainRetention` 配置。新增增量时需要链中最早的文件仍在有效期内。到期后禁止新的下载和增量引用，已开始的操作可以继续使用文件。暂存文件清理成功后释放容量，清理失败会自动重试。容量用尽或文件尚未就绪时返回 409。任务状态存在进程内，服务重启后需要重新提交。备份 ID 绑定源库实例，删除并重建同名库后，旧 ID 返回 404。
+每个 handler 同时运行一个异步备份任务，最长运行一小时。普通全量备份最多保留八份，从完成起保留一小时。可作为增量基线的全量备份和增量备份共最多保留 128 份，默认每份从成功完成起保留 48 小时，通过 `Options.BackupChainRetention` 配置。新增增量时需要链中最早的文件仍在有效期内。到期后禁止新的下载和增量引用，已开始的操作可以继续使用文件。暂存文件清理成功后释放容量，清理失败会自动重试。容量用尽或文件尚未就绪时返回 409。备份 ID 绑定源库实例，删除并重建同名库后，旧 ID 返回 404，列表也会过滤这些记录。
+
+异步备份的文件和元数据保存在服务运行账户的用户缓存目录中，路径为 `etsdb/http-staging/backups/<实例路径摘要>/backup-<ID>/`，其中实例路径摘要由 Store 的绝对路径生成。该目录与同步传输使用的 `transfer-*` 临时目录分开。服务使用同一账户、同一实例路径重新启动后，会加载未过期记录、检查文件类型与大小，并恢复下载和到期清理。成功备份的到期时间保持不变，增量链可继续追加。运行中断的任务恢复为 `failed`，错误码为 `backup_interrupted`，从恢复时起最多保留一小时。文件缺失、类型异常或大小不符的成功任务恢复为 `failed`，错误码为 `backup_file_unavailable`。元数据损坏或版本无法识别的目录保留在磁盘上供排查，并从列表中排除。缓存目录被外部清理后无法恢复相应备份。
+
+列表包含运行中、成功和失败任务，空列表返回 `{"backups":[]}`。每条任务增加 `created_at`，终态任务增加 `completed_at`，时间采用 UTC RFC 3339 格式。查询列表与查询单条状态使用相同的 `database.backup` 权限，客户端重连后可加载列表并继续轮询运行中的任务。升级前创建的临时备份缺少持久化元数据，无法通过新列表恢复。
 
 恢复上传会话绑定目标库名。对创建响应中的 `Location` 发起 `PATCH`，请求体是原生备份的连续字节，使用 `Content-Type: application/octet-stream` 和 `Upload-Offset` 指明起点。连接中断或偏移量冲突后，用 `HEAD` 查询服务端确认的 `Upload-Offset`，从该位置继续发送。偏移量达到 `Upload-Length` 后调用 `/complete`。恢复成功后，在会话有效期内重试完成请求仍返回 201。
 
@@ -115,7 +120,7 @@ Go 调用先用 `db.Backup(ctx, "full.etsdb", etsdb.BackupOptions{Chainable: tru
 
 会话从创建起保留一小时，响应通过 `Upload-Expires` 返回到期时间。每个 handler 最多同时保留四个占用暂存空间的上传，最多保留 128 条会话记录。完成恢复后立即释放上传名额，保留会话记录供客户端重试。放弃上传时可用 `DELETE` 释放名额和记录。每个会话的文件大小受 `MaxRestoreBytes` 限制。服务重启后需要重新创建会话。
 
-备份和恢复暂存文件位于服务账户的用户缓存目录下的 `etsdb/http-staging`。构造 handler 时会清理超过一小时且未被文件锁保护的暂存目录。
+同步备份和恢复暂存文件位于服务账户的用户缓存目录下的 `etsdb/http-staging/transfer-*`。异步备份使用独立的 `backups/<实例路径摘要>/backup-<ID>` 子目录。启动恢复发现过期备份时会安排后台清理，清理失败按一分钟间隔重试。缺少元数据的目录会在创建满一小时后重新获取文件锁并检查内容，仍缺少元数据时执行清理。若期间已生成有效元数据，则恢复为正常任务。
 
 ```sh
 curl --fail -o factory.etsdb http://localhost:8080/etsdb/api/v1/databases/factory/backup

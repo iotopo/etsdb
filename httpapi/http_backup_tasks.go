@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,6 +23,8 @@ type backupTasks struct {
 	mu      sync.Mutex
 	running bool
 	jobs    map[string]*backupTask
+	root    string
+	orphans map[string]*time.Timer
 }
 
 type backupTask struct {
@@ -32,19 +36,23 @@ type backupTask struct {
 	parents         []*backupTask
 	retention       time.Duration
 	maxScratchBytes int64
+	lease           *os.File
+	timer           *time.Timer
 }
 
 type backupTaskStatus struct {
-	ID        string     `json:"backup_id"`
-	Database  string     `json:"database"`
-	Kind      string     `json:"kind"`
-	BaseID    string     `json:"base_backup_id,omitempty"`
-	Chainable bool       `json:"chainable,omitempty"`
-	State     string     `json:"state"`
-	ErrorCode string     `json:"error_code,omitempty"`
-	SizeBytes int64      `json:"size_bytes,omitempty"`
-	Download  string     `json:"download,omitempty"`
-	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	ID          string     `json:"backup_id"`
+	Database    string     `json:"database"`
+	Kind        string     `json:"kind"`
+	BaseID      string     `json:"base_backup_id,omitempty"`
+	Chainable   bool       `json:"chainable,omitempty"`
+	State       string     `json:"state"`
+	ErrorCode   string     `json:"error_code,omitempty"`
+	SizeBytes   int64      `json:"size_bytes,omitempty"`
+	Download    string     `json:"download,omitempty"`
+	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
+	CompletedAt *time.Time `json:"completed_at,omitempty"`
 }
 
 func (h *storeHTTPHandler) startBackup(w http.ResponseWriter, r *http.Request) error {
@@ -82,7 +90,7 @@ func (h *storeHTTPHandler) startBackup(w http.ResponseWriter, r *http.Request) e
 	}
 	id := rand.Text()
 	location := PathPrefix + "databases/" + httpEscapeName(info.Name) + "/backups/" + id
-	status := backupTaskStatus{ID: id, Database: info.Name, Kind: req.Kind, BaseID: req.BaseID, Chainable: req.Chainable, State: "running"}
+	status := backupTaskStatus{ID: id, Database: info.Name, Kind: req.Kind, BaseID: req.BaseID, Chainable: req.Chainable, State: "running", CreatedAt: time.Now().UTC()}
 	body, err := h.encodeJSON(status)
 	if err != nil {
 		return err
@@ -111,23 +119,33 @@ func (h *storeHTTPHandler) startBackup(w http.ResponseWriter, r *http.Request) e
 			tasks.mu.Unlock()
 			return etsdb.ErrNotFound
 		}
-		parents = append(append([]*backupTask(nil), base.parents...), base)
-		for _, parent := range parents {
-			if tasks.jobs[parent.status.ID] != parent || !parent.status.Chainable || parent.status.State != "succeeded" ||
-				parent.expired() {
+		for parent := base; ; parent = tasks.jobs[parent.status.BaseID] {
+			if parent == nil || len(parents) >= maxRetainedChainBackups || slices.Contains(parents, parent) ||
+				parent.status.Database != info.Name || parent.instance != db.InstanceID() ||
+				!parent.status.Chainable || parent.status.State != "succeeded" || parent.expired() {
 				tasks.mu.Unlock()
 				httpWriteAPIError(w, http.StatusConflict, "backup_unavailable", "backup chain is unavailable")
 				return nil
 			}
+			parents = append(parents, parent)
+			if parent.status.BaseID == "" {
+				break
+			}
 		}
+		slices.Reverse(parents)
 	}
-	dir, cleanup, err := h.stageWithCleanup()
+	dir, cleanup, lease, err := tasks.createDirectory(id)
 	if err != nil {
 		tasks.mu.Unlock()
 		return err
 	}
 	job := &backupTask{status: status, instance: db.InstanceID(), path: filepath.Join(dir, "database.etsdb"), cleanup: cleanup, parents: parents,
-		retention: retention, maxScratchBytes: h.opts.MaxBackupScratchBytes}
+		retention: retention, maxScratchBytes: h.opts.MaxBackupScratchBytes, lease: lease}
+	if err := job.persist(); err != nil {
+		_ = cleanup(false)
+		tasks.mu.Unlock()
+		return err
+	}
 	for _, parent := range parents {
 		parent.files.RLock()
 	}
@@ -161,6 +179,8 @@ func (tasks *backupTasks) run(db etsdb.Database, job *backupTask, download strin
 		expires = time.Now().UTC().Add(min(job.retention, backupRetention))
 	}
 	tasks.mu.Lock()
+	completed := time.Now().UTC()
+	job.status.CompletedAt = &completed
 	job.status.ExpiresAt = &expires
 	if err != nil {
 		job.status.State = "failed"
@@ -170,9 +190,15 @@ func (tasks *backupTasks) run(db etsdb.Database, job *backupTask, download strin
 		job.status.SizeBytes = info.TotalBytes
 		job.status.Download = download
 	}
+	if err := job.persist(); err != nil {
+		job.status.State = "failed"
+		job.status.ErrorCode = "backup_metadata_failed"
+		job.status.Download = ""
+		job.status.SizeBytes = 0
+	}
 	tasks.running = false
+	job.timer = time.AfterFunc(time.Until(expires), func() { tasks.cleanupExpired(job) })
 	tasks.mu.Unlock()
-	time.AfterFunc(time.Until(expires), func() { tasks.cleanupExpired(job) })
 }
 
 // Call under the task registry lock.
@@ -186,12 +212,39 @@ func (tasks *backupTasks) cleanupExpired(job *backupTask) {
 	err := job.cleanup(true)
 	job.files.Unlock()
 	if err != nil {
-		time.AfterFunc(backupCleanupRetry, func() { tasks.cleanupExpired(job) })
+		tasks.mu.Lock()
+		job.timer = time.AfterFunc(backupCleanupRetry, func() { tasks.cleanupExpired(job) })
+		tasks.mu.Unlock()
 		return
 	}
 	tasks.mu.Lock()
 	delete(tasks.jobs, job.status.ID)
 	tasks.mu.Unlock()
+}
+
+func (h *storeHTTPHandler) listBackups(w http.ResponseWriter, r *http.Request) error {
+	db, err := h.database(r)
+	if err != nil {
+		return err
+	}
+	items := make([]backupTaskStatus, 0)
+	h.backups.mu.Lock()
+	for _, job := range h.backups.jobs {
+		if !job.expired() && job.status.Database == db.Name() && job.instance == db.InstanceID() {
+			items = append(items, job.status)
+		}
+	}
+	h.backups.mu.Unlock()
+	slices.SortFunc(items, func(a, b backupTaskStatus) int {
+		if order := b.CreatedAt.Compare(a.CreatedAt); order != 0 {
+			return order
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	w.Header().Set("Cache-Control", "no-store")
+	return h.json(w, http.StatusOK, struct {
+		Backups []backupTaskStatus `json:"backups"`
+	}{items})
 }
 
 func (h *storeHTTPHandler) backupStatus(w http.ResponseWriter, r *http.Request) error {
