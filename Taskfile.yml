@@ -1,0 +1,59 @@
+version: '3'
+
+vars:
+  DIST_DIR: '{{.DIST_DIR | default "dist"}}'
+  PYTHON: '{{.PYTHON | default "python"}}'
+  COMMIT:
+    sh: git rev-parse HEAD
+
+tasks:
+  default:
+    desc: Run tests and static checks
+    deps:
+      - test
+      - vet
+
+  test:
+    desc: Run all Go tests
+    cmds:
+      - go test ./...
+
+  vet:
+    desc: Run go vet
+    cmds:
+      - go vet ./...
+
+  check:
+    desc: Run tests and static checks
+    deps:
+      - test
+      - vet
+
+  build:
+    desc: Build the local etsdb executable
+    vars:
+      BINARY: '{{if eq OS "windows"}}{{.DIST_DIR}}/etsdb.exe{{else}}{{.DIST_DIR}}/etsdb{{end}}'
+    cmds:
+      - '{{.PYTHON}} -c "from pathlib import Path; Path(r\"{{.DIST_DIR}}\").mkdir(parents=True, exist_ok=True)"'
+      - go build -trimpath -o "{{.BINARY}}" ./cmd/etsdb
+
+  package:
+    desc: Build six release archives and checksums (use VERSION=v1.1.0-rc.1)
+    deps:
+      - check
+    requires:
+      vars:
+        - VERSION
+    cmds:
+      - '{{.PYTHON}} scripts/release.py --version "{{.VERSION}}" --commit "{{.COMMIT}}" --output "{{.DIST_DIR}}"'
+
+  package:clean:
+    desc: Remove local build artifacts
+    cmds:
+      - '{{.PYTHON}} -c "import shutil; shutil.rmtree(r\"{{.DIST_DIR}}\", ignore_errors=True)"'
+
+  package:clean-build:
+    desc: Remove local build artifacts and rebuild release archives
+    cmds:
+      - task: package:clean
+      - task: package

@@ -10,8 +10,9 @@ import (
 	"math/bits"
 	"time"
 
+	"github.com/golang/snappy"
 	"github.com/iotopo/etsdb/point"
-	"github.com/klauspost/compress/snappy"
+	klauspostSnappy "github.com/klauspost/compress/snappy"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -463,11 +464,11 @@ func Decode(data []byte, maxBytes int) ([]point.Value, error) {
 			raw = binary.LittleEndian.AppendUint64(raw, x)
 		}
 	case snappyCodec:
-		l, e := snappy.DecodedLen(b)
+		l, e := klauspostSnappy.DecodedLen(b)
 		if e != nil || uint64(l) != size {
 			return nil, fmt.Errorf("invalid snappy size")
 		}
-		raw, e = snappy.Decode(nil, b)
+		raw, e = klauspostSnappy.Decode(nil, b)
 		if e != nil {
 			return nil, e
 		}
