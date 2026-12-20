@@ -1,0 +1,238 @@
+# ETSDB
+
+[English](README.md) | 简体中文
+
+ETSDB 是基于 Badger v4 的 Go 嵌入式时序数据库，适合工业传感器采样、设备遥测和应用指标。直接在 Go 应用中写入、查询和管理数据，也可以通过内置 HTTP handler 提供网络接口。
+
+**环境要求：Go 1.26 或更高版本。** 应用负责数据目录、配置、日志和服务生命周期。
+
+## 主要功能
+
+| 功能 | 能做什么 |
+| --- | --- |
+| 多数据库 | 一个 Store 管理多个逻辑数据库，每个数据库独立设置时间精度、时区和保留期 |
+| 时序写入 | 单条写入、原子批量写入、重复时间点按字段合并；自动创建表、字段 schema 和标签索引 |
+| 查询与聚合 | 按时间和标签查询，支持字段选择、分页、流式读取、时间窗口聚合、填充和差分等变换 |
+| 数据管理 | 条件删除、范围清空、删表、删库，以及按保留期自动清理 |
+| 数据压缩 | 按时间窗口对历史采样进行列式压缩，减少存储空间占用 |
+| 备份与维护 | 整 Store 和单数据库备份恢复，以及后台存储维护 |
+| HTTP 接口 | 多数据库 JSON API，以及 NDJSON 流式查询 |
+| 主备复制 | 主备同步、计划切换和故障接管，详见[复制指南](docs/replication.zh-CN.md) |
+| 运行监测 | Store / Database 实时统计，以及写入系统库的历史运行指标 |
+
+压缩效果参考：历史合成基准中，列式压缩后的文件大小较行式布局减少约 **70%–75%**，实际效果因数据而异。详见[基准报告](specs/benchmarks/compact-p0/README.md)。
+
+## 快速开始
+
+### 1. 安装
+
+在已有 Go 项目中添加依赖：
+
+```sh
+go get github.com/iotopo/etsdb
+```
+
+如果是新项目，先运行 `go mod init example.com/etsdb-demo`。
+
+### 2. 写入并查询一条数据
+
+将下面的代码保存为 `main.go`，运行 `go run .`。示例会在 `./data/edge` 创建数据目录，在 `factory` 数据库中写入一条温度采样，再按设备和时间查询。
+
+```go
+package main
+
+import (
+    "context"
+    "fmt"
+    "time"
+
+    "github.com/iotopo/etsdb"
+)
+
+func main() {
+    ctx := context.Background()
+
+    // 打开或创建数据目录；退出时关闭 Store。
+    store, err := etsdb.OpenOrCreate("./data/edge", etsdb.Options{})
+    if err != nil {
+        panic(err)
+    }
+    defer store.Close(context.Background())
+
+    // 数据库需要显式创建，表和字段会在首次写入时自动创建。
+    db, err := store.CreateDatabaseIfNotExist(ctx, "factory", etsdb.DatabaseOptions{
+        Precision: etsdb.PrecisionMillisecond,
+        Retention: 30 * 24 * time.Hour,
+    })
+    if err != nil {
+        panic(err)
+    }
+
+    now := time.Now().UTC().Truncate(time.Millisecond)
+    err = db.Write(ctx, "telemetry",
+        map[string]string{"device_id": "pump-001"},
+        now,
+        map[string]any{"temperature": 25.6},
+    )
+    if err != nil {
+        panic(err)
+    }
+
+    end := now.Add(time.Second)
+    result, err := db.Query(ctx, &etsdb.Query{
+        Table:  "telemetry",
+        Tags:   map[string]string{"device_id": "pump-001"},
+        Since:  &now,
+        Until:  &end,
+        Fields: []etsdb.QueryField{{Name: "temperature"}},
+    })
+    if err != nil {
+        panic(err)
+    }
+
+    // 结果按序列分组，每行的第一列为时间，后面是所选字段。
+    for series, err := range result.Series {
+        if err != nil {
+            panic(err)
+        }
+        fmt.Println(series.Columns)
+        for row, err := range series.Rows {
+            if err != nil {
+                panic(err)
+            }
+            fmt.Println(row[0].ToValue(), row[1].ToValue())
+        }
+    }
+}
+```
+
+输出类似下面这样，时间为实际写入时间：
+
+```text
+[time temperature]
+2026-12-20 08:00:00 +0000 UTC 25.6
+```
+
+`CreateDatabaseIfNotExist` 在数据库已存在时沿用已保存的配置。应用只需关闭 Store，Database 句柄不需要单独关闭。
+
+## 理解数据模型
+
+```text
+Store：一个数据目录，共享存储资源
+└── Database：逻辑数据库，独立配置精度、时区和保留期
+    └── Table：一类数据，例如 telemetry
+        └── Series：Table + 完整 Tags，例如 device_id=pump-001
+            └── Point：时间戳 + Fields，例如 temperature=25.6
+```
+
+- **Tags 用于筛选和区分序列**：类型为 `map[string]string`，适合设备编号、产线等属性。查询按精确匹配和 AND 关系处理，标签顺序不影响序列身份。
+- **Fields 用于保存采样值**：写入使用 `map[string]any`，支持整数、浮点数、字符串、布尔值、时间和 `nil`。查询结果使用 `point.Value`，通过 `ToValue()` 获取 Go 原生值。
+- **表和字段自动创建**：同一张表的同名字段类型固定，首次非空值确定类型；类型冲突返回 `ErrFieldTypeConflict`。允许新增字段或省略部分字段。
+- **重复时间点按字段合并**：同一表、完整 Tags 和按精度截断后的时间戳相同，就视为同一个点。未提供或为 `nil` 的字段保留旧值，非空字段更新旧值。
+
+标签组合越多，序列和索引开销越大。请求 ID 等不断变化的值通常应放在 Fields；字段不自动建立二级索引。详细规则见[写入语义](docs/write-semantics.zh-CN.md)。
+
+## 常用操作
+
+下面的片段沿用快速开始中的 `ctx` 和 `db`。
+
+### 批量写入
+
+```go
+err := db.WriteBatch(ctx, []etsdb.Record{
+    {
+        Table:     "telemetry",
+        Tags:      map[string]string{"device_id": "pump-001"},
+        Timestamp: time.Now(),
+        Fields:    map[string]any{"temperature": 25.6, "pressure": 5.2},
+    },
+    {
+        Table:     "telemetry",
+        Tags:      map[string]string{"device_id": "pump-002"},
+        Timestamp: time.Now(),
+        Fields:    map[string]any{"temperature": 26.1, "pressure": 5.4},
+    },
+})
+if err != nil {
+    panic(err)
+}
+```
+
+一个批次属于同一数据库，可以跨表和时间窗口。整批原子提交；校验失败或超出事务容量时整批失败，不会自动拆批。超出容量返回 `ErrWriteBatchTooLarge`。
+
+### 按时间窗口聚合
+
+查询过去一小时内，每台设备每 5 分钟的平均温度和最高温度：
+
+```go
+until := time.Now()
+since := until.Add(-time.Hour)
+result, err := db.Query(ctx, &etsdb.Query{
+    Table:    "telemetry",
+    Since:    &since,
+    Until:    &until,
+    Interval: 5 * time.Minute,
+    Fields: []etsdb.QueryField{
+        {Name: "temperature", Aggregate: etsdb.AggregateAvg, Alias: "avg_temperature"},
+        {Name: "temperature", Aggregate: etsdb.AggregateMax, Alias: "max_temperature"},
+    },
+})
+if err != nil {
+    panic(err)
+}
+// 按快速开始中的方式遍历 result.Series 和 series.Rows。
+```
+
+省略 Tags 时查询该表的所有序列，结果仍按序列分组。读取时应先消费当前序列的 Rows，再进入下一个序列；两个迭代器均只能消费一次。更多查询、分页、填充和变换示例见[查询指南](docs/query-guide.zh-CN.md)。
+
+### 提供 HTTP 服务
+
+在仓库根目录运行现成示例：
+
+```sh
+go run ./examples/httpserver -precision ms -data-dir ./data/http -addr :8080
+```
+
+也可以在自己的 Go 服务中使用 `httpapi.NewHandler(store, httpapi.Options{})`，将 handler 挂载到 `httpapi.PathPrefix`（`/etsdb/api/v1/`）。支持建库、写入、批量写入、查询、计数、删除和 schema 等操作；宿主负责监听、TLS 和认证权限。
+
+请求示例与完整接口见 [HTTP 示例](examples/httpserver/README.md)和 [HTTP API 文档](docs/http-api.zh-CN.md)。
+
+## 文档导航
+
+| 想了解什么 | 文档 |
+| --- | --- |
+| 创建与打开数据库、配置精度和时区 | [初始化与时区](docs/time-and-configuration.zh-CN.md) |
+| 字段类型、批量写入、重复点合并 | [写入语义](docs/write-semantics.zh-CN.md) |
+| 查询、聚合、填充、变换和分页 | [查询指南](docs/query-guide.zh-CN.md) |
+| 删除、清空、删表和保留期 | [数据管理](docs/data-management.zh-CN.md) |
+| 备份恢复、压缩和后台维护 | [存储与备份](docs/storage-guide.zh-CN.md) |
+| 内存和存储参数调优 | [调优指南](docs/tuning.zh-CN.md) |
+| 主备同步、切换和故障接管 | [复制指南](docs/replication.zh-CN.md) · [操作手册](docs/replication-operations.zh-CN.md) |
+| 实时统计和历史运行指标 | [指标监测](docs/monitoring.zh-CN.md) |
+| 监测性能与资源开销 | [监测性能验证](docs/monitoring-performance.zh-CN.md) |
+| 主备方案历史审查与整改记录 | [生产设计复盘](docs/replication-production-review.zh-CN.md) |
+| 存储实现原理 | [存储设计](specs/storage-design.md) |
+
+## 更多示例与开发验证
+
+以下命令在仓库根目录运行：
+
+```sh
+# 工业传感器：设备标签、多字段、时间查询和流式降采样。
+go run ./examples/industrial -precision ms -data-dir ./data/industrial
+
+# 应用指标采集。
+go run ./examples/apm
+```
+
+主备复制示例需要两个终端，启动步骤见[双进程复制示例](examples/replication/README.md)。
+
+核心 API 位于根包 `github.com/iotopo/etsdb`，HTTP 使用 `httpapi`，复制使用 `replication`，采样值类型使用 `point`，日志适配器使用 `logger`。核心实现位于 `internal/engine`。
+
+开发验证：
+
+```sh
+go test ./...
+go test -race ./...
+go vet ./...
+```

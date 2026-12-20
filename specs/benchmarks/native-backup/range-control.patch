@@ -1,0 +1,28 @@
+--- current
++++ control
+@@ -40,14 +40,11 @@
+ 	if len(prefix) == 0 || limit <= 0 {
+ 		return nil, fmt.Errorf("nonempty index prefix and positive page limit required")
+ 	}
+-	if len(after) > 0 && !bytes.HasPrefix(after, prefix) {
+-		return nil, fmt.Errorf("index cursor is outside prefix")
+-	}
+ 	var page [][]byte
+ 	err := s.db.view(ctx, func(txn *namespaceTxn) error {
+ 		opts := badger.DefaultIteratorOptions
+ 		opts.PrefetchValues = false
+-		opts.Prefix = prefix
++		opts.Prefix = nil
+ 		it := txn.NewIterator(opts)
+ 		defer it.Close()
+ 
+@@ -55,7 +52,8 @@
+ 		if len(after) > 0 {
+ 			seek = append(bytes.Clone(after), 0)
+ 		}
+-		for it.Seek(seek); it.ValidForPrefix(prefix) && len(page) < limit; it.Next() {
++		for it.Seek(seek); it.Valid() && len(page) < limit; it.Next() {
++ if bytes.Compare(it.Item().Key(),prefixEnd(prefix))>=0 { break }
+ 			if err := ctx.Err(); err != nil {
+ 				return err
+ 			}

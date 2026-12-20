@@ -1,0 +1,240 @@
+# ETSDB
+
+English | [简体中文](README.zh-CN.md)
+
+ETSDB is an embedded time-series database for Go, built on Badger v4. It is designed for industrial sensor readings, device telemetry, and application metrics. Write, query, and manage data directly from your Go application, or expose a network API through the built-in HTTP handler.
+
+**Requires Go 1.26 or later.** Your application manages the data directory, configuration, logging, and service lifecycle.
+
+## Features
+
+| Feature | Capabilities |
+| --- | --- |
+| Multiple databases | Manage multiple logical databases in one Store, each with its own timestamp precision, time zone, and retention period |
+| Time-series writes | Single and atomic batch writes, field-level merging of duplicate points, and automatic creation of tables, field schemas, and tag indexes |
+| Queries and aggregation | Filter by time and tags; select fields; use pagination, streaming results, time-window aggregation, gap filling, and transformations such as differences |
+| Data management | Conditional deletion, range truncation, table and database deletion, and automatic retention cleanup |
+| Data compression | Compress historical samples into columnar blocks by time window to reduce storage usage |
+| Backup and maintenance | Back up and restore entire Stores or individual databases, with background storage maintenance |
+| HTTP API | Multi-database JSON API and streaming queries over NDJSON |
+| Primary–replica replication | Synchronization, planned switchover, and failover; see the [replication guide](docs/replication.md) |
+| Monitoring | Live Store and Database statistics, plus historical operational metrics stored in a system database |
+
+Compression reference: in historical synthetic benchmarks, the columnar layout reduced file sizes by approximately **70%–75%** compared with a row-oriented layout. Actual results depend on your data. See the [benchmark report](specs/benchmarks/compact-p0/README.md).
+
+## Quick start
+
+### 1. Install
+
+Add the dependency to an existing Go project:
+
+```sh
+go get github.com/iotopo/etsdb
+```
+
+For a new project, run `go mod init example.com/etsdb-demo` first.
+
+### 2. Write and query a sample
+
+Save the following code as `main.go` and run `go run .`. The example creates a data directory at `./data/edge`, writes a temperature sample to the `factory` database, and queries it by device and time.
+
+```go
+package main
+
+import (
+    "context"
+    "fmt"
+    "time"
+
+    "github.com/iotopo/etsdb"
+)
+
+func main() {
+    ctx := context.Background()
+
+    // Open or create the data directory; close the Store on exit.
+    store, err := etsdb.OpenOrCreate("./data/edge", etsdb.Options{})
+    if err != nil {
+        panic(err)
+    }
+    defer store.Close(context.Background())
+
+    // Create the database explicitly; tables and fields are created on the first write.
+    db, err := store.CreateDatabaseIfNotExist(ctx, "factory", etsdb.DatabaseOptions{
+        Precision: etsdb.PrecisionMillisecond,
+        Retention: 30 * 24 * time.Hour,
+    })
+    if err != nil {
+        panic(err)
+    }
+
+    now := time.Now().UTC().Truncate(time.Millisecond)
+    err = db.Write(ctx, "telemetry",
+        map[string]string{"device_id": "pump-001"},
+        now,
+        map[string]any{"temperature": 25.6},
+    )
+    if err != nil {
+        panic(err)
+    }
+
+    end := now.Add(time.Second)
+    result, err := db.Query(ctx, &etsdb.Query{
+        Table:  "telemetry",
+        Tags:   map[string]string{"device_id": "pump-001"},
+        Since:  &now,
+        Until:  &end,
+        Fields: []etsdb.QueryField{{Name: "temperature"}},
+    })
+    if err != nil {
+        panic(err)
+    }
+
+    // Results are grouped by series. Each row contains the time followed by the selected fields.
+    for series, err := range result.Series {
+        if err != nil {
+            panic(err)
+        }
+        fmt.Println(series.Columns)
+        for row, err := range series.Rows {
+            if err != nil {
+                panic(err)
+            }
+            fmt.Println(row[0].ToValue(), row[1].ToValue())
+        }
+    }
+}
+```
+
+Example output, with the timestamp of your write:
+
+```text
+[time temperature]
+2026-12-20 08:00:00 +0000 UTC 25.6
+```
+
+If the database already exists, `CreateDatabaseIfNotExist` keeps its saved configuration. Close the Store when your application exits; Database handles do not need to be closed separately.
+
+## Data model
+
+```text
+Store: one data directory with shared storage resources
+└── Database: a logical database with its own precision, time zone, and retention
+    └── Table: a category of data, such as telemetry
+        └── Series: Table + complete Tags, such as device_id=pump-001
+            └── Point: timestamp + Fields, such as temperature=25.6
+```
+
+- **Tags identify and filter series.** Use `map[string]string` for attributes such as device IDs and production lines. Tag filters use exact matches combined with AND. Tag order does not affect series identity.
+- **Fields hold sample values.** Writes accept `map[string]any` with integers, floating-point numbers, strings, booleans, timestamps, and `nil`. Query results use `point.Value`; call `ToValue()` to get native Go values.
+- **Tables and fields are created automatically.** Within a table, the first non-null value determines a field's type. Conflicting types return `ErrFieldTypeConflict`. You can add fields or omit fields from a write.
+- **Duplicate points merge by field.** Points with the same table, complete tag set, and timestamp truncated to the database precision are treated as one point. Missing or `nil` fields preserve existing values; non-null fields update them.
+
+More tag combinations mean more series and index overhead. Frequently changing values such as request IDs usually belong in Fields. Fields are not automatically indexed. See [write semantics](docs/write-semantics.md) for details.
+
+## Common operations
+
+These snippets reuse `ctx` and `db` from the quick start.
+
+### Batch writes
+
+```go
+err := db.WriteBatch(ctx, []etsdb.Record{
+    {
+        Table:     "telemetry",
+        Tags:      map[string]string{"device_id": "pump-001"},
+        Timestamp: time.Now(),
+        Fields:    map[string]any{"temperature": 25.6, "pressure": 5.2},
+    },
+    {
+        Table:     "telemetry",
+        Tags:      map[string]string{"device_id": "pump-002"},
+        Timestamp: time.Now(),
+        Fields:    map[string]any{"temperature": 26.1, "pressure": 5.4},
+    },
+})
+if err != nil {
+    panic(err)
+}
+```
+
+A batch belongs to one database and can span tables and time windows. It commits atomically: validation errors or transaction capacity limits fail the entire batch without automatically splitting it. Exceeding transaction capacity returns `ErrWriteBatchTooLarge`.
+
+### Time-window aggregation
+
+Query the average and maximum temperature for each device in five-minute windows over the past hour:
+
+```go
+until := time.Now()
+since := until.Add(-time.Hour)
+result, err := db.Query(ctx, &etsdb.Query{
+    Table:    "telemetry",
+    Since:    &since,
+    Until:    &until,
+    Interval: 5 * time.Minute,
+    Fields: []etsdb.QueryField{
+        {Name: "temperature", Aggregate: etsdb.AggregateAvg, Alias: "avg_temperature"},
+        {Name: "temperature", Aggregate: etsdb.AggregateMax, Alias: "max_temperature"},
+    },
+})
+if err != nil {
+    panic(err)
+}
+// Iterate over result.Series and series.Rows as shown in the quick start.
+```
+
+Omitting Tags queries all series in the table; results remain grouped by series. Consume each series' Rows before moving to the next series. Both iterators can be consumed only once. See the [query guide](docs/query-guide.md) for more examples of queries, pagination, gap filling, and transformations.
+
+### Serve an HTTP API
+
+Run the example from the repository root:
+
+```sh
+go run ./examples/httpserver -precision ms -data-dir ./data/http -addr :8080
+```
+
+To integrate with your own Go service, create a handler with `httpapi.NewHandler(store, httpapi.Options{})` and mount it at `httpapi.PathPrefix` (`/etsdb/api/v1/`). The API supports database creation, writes, batch writes, queries, counts, deletion, and schema operations. Your application manages the listener, TLS, authentication, and authorization.
+
+See the [HTTP example](examples/httpserver/README.md) and [HTTP API documentation](docs/http-api.md) for requests and the full API reference.
+
+## Documentation
+
+Each guide is available in English and Simplified Chinese. Use the language links at the top of each document to switch.
+
+| Topic | Guide |
+| --- | --- |
+| Creating and opening databases, timestamp precision, and time zones | [Initialization and time zones](docs/time-and-configuration.md) |
+| Field types, batch writes, and duplicate-point merging | [Write semantics](docs/write-semantics.md) |
+| Queries, aggregation, gap filling, transformations, and pagination | [Query guide](docs/query-guide.md) |
+| Deletion, truncation, table deletion, and retention | [Data management](docs/data-management.md) |
+| Backup, restore, compression, and background maintenance | [Storage and backup](docs/storage-guide.md) |
+| Memory and storage tuning | [Tuning guide](docs/tuning.md) |
+| Primary–replica synchronization, switchover, and failover | [Replication guide](docs/replication.md) · [Operations manual (Chinese)](docs/replication-operations.md) |
+| Live statistics and historical operational metrics | [Monitoring](docs/monitoring.md) |
+| Monitoring overhead and resource measurements | [Monitoring performance](docs/monitoring-performance.md) |
+| Historical replication review and remediation | [Production design review](docs/replication-production-review.md) |
+| Storage internals | [Storage design](specs/storage-design.md) |
+
+## More examples and development checks
+
+Run these commands from the repository root:
+
+```sh
+# Industrial sensors: device tags, multiple fields, time queries, and streaming downsampling.
+go run ./examples/industrial -precision ms -data-dir ./data/industrial
+
+# Application metrics collection.
+go run ./examples/apm
+```
+
+The replication example requires two terminals. See the [two-process replication example](examples/replication/README.md) for startup instructions.
+
+The core API lives in the root package, `github.com/iotopo/etsdb`. Use `httpapi` for HTTP, `replication` for replication, `point` for sample value types, and `logger` for logging adapters. The core implementation lives in `internal/engine`.
+
+Development checks:
+
+```sh
+go test ./...
+go test -race ./...
+go vet ./...
+```

@@ -1,0 +1,40 @@
+{
+  "FormatVersion": 4,
+  "StorageVersion": 9,
+  "ReadVersion": 31,
+  "Checkpoint": "2026-12-14T10:09:36.8997705Z",
+  "Completed": "2026-12-14T10:09:36.9037688Z",
+  "Databases": [
+    {
+      "ID": 1,
+      "Name": "_internal",
+      "Options": {
+        "Precision": "ns",
+        "Retention": 604800000000000,
+        "CompressionWindow": 3600000000000
+      },
+      "State": "active",
+      "ExpiredBefore": "2026-12-07T10:09:36.8997705Z"
+    },
+    {
+      "ID": 2,
+      "Name": "compat",
+      "Options": {
+        "Precision": "ms",
+        "Retention": 0,
+        "CompressionWindow": 3600000000000
+      },
+      "State": "active",
+      "ExpiredBefore": "0001-01-01T00:00:00Z"
+    }
+  ],
+  "DatabaseSequence": 2,
+  "Files": [
+    {
+      "Path": "data.bin",
+      "Size": 21204,
+      "SHA256": "22b1f63d60fb2c2fa953eff1ff2eb7c40354c055e69cb6d484c511fb9aeccbb4"
+    }
+  ],
+  "TotalBytes": 21204
+}

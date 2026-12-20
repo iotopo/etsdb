@@ -1,0 +1,12 @@
+--- current
++++ control
+@@ -131,7 +131,8 @@
+ 	stream.NumGo = 1
+ 	stream.MaxSize = 8 << 20
+ 	stream.LogPrefix = "ETSDB.Backup"
+-	_, e := stream.BackupContext(ctx, contextWriter{ctx: ctx, w: w}, 0)
++ stream.ChooseKey = func(*badger.Item) bool { return ctx.Err() == nil }
++	_, e := stream.Backup(contextWriter{ctx: ctx, w: w}, 0)
+ 	if e != nil {
+ 		return e
+ 	}

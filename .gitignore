@@ -1,0 +1,9 @@
+bin/
+data/
+/scripts/__pycache__
+
+# Test-generated benchmark data and local report runs. Keep curated Markdown reports.
+/benchmark-reports/
+/specs/benchmarks/**/*.json
+/specs/benchmarks/**/*.txt
+/specs/benchmarks/latest/
