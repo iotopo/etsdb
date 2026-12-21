@@ -2,9 +2,9 @@
 
 English | [简体中文](README.zh-CN.md)
 
-ETSDB is an embedded time-series database for Go, built on Badger v4. It is designed for industrial sensor readings, device telemetry, and application metrics. Write, query, and manage data directly from your Go application, or expose a network API through the built-in HTTP handler.
+ETSDB is an embedded time-series database for Go, built on Badger v4. It is designed for industrial sensor readings, device telemetry, and application metrics. Embed it in your Go application to write, query, and manage data directly, or run it as a standalone HTTP service for clients.
 
-**Requires Go 1.26 or later.** Your application manages the data directory, configuration, logging, and service lifecycle.
+**Embedding or building from source requires Go 1.26 or later; prebuilt binaries do not require Go.** In embedded mode, your application manages the data directory, configuration, logging, and service lifecycle.
 
 ## Features
 
@@ -24,7 +24,11 @@ Compression reference: in historical synthetic benchmarks, the columnar layout r
 
 ## Quick start
 
-### 1. Install
+Choose [embedded mode](#embedded-mode) to integrate ETSDB into a Go application, or [standalone mode](#standalone-mode) to run an HTTP service for Studio or other clients.
+
+### Embedded mode
+
+#### 1. Install
 
 Add the dependency to an existing Go project:
 
@@ -34,7 +38,7 @@ go get github.com/iotopo/etsdb
 
 For a new project, run `go mod init example.com/etsdb-demo` first.
 
-### 2. Write and query a sample
+#### 2. Write and query a sample
 
 Save the following code as `main.go` and run `go run .`. The example creates a data directory at `./data/edge`, writes a temperature sample to the `factory` database, and queries it by device and time.
 
@@ -115,6 +119,72 @@ Example output, with the timestamp of your write:
 
 If the database already exists, `CreateDatabaseIfNotExist` keeps its saved configuration. Close the Store when your application exits; Database handles do not need to be closed separately.
 
+### Standalone mode
+
+#### 1. Start the server
+
+Prebuilt archives are published to GitHub Releases for Windows, Linux and macOS
+(darwin), with amd64 and arm64 variants and SHA-256 checksums. Pushing a tag
+automatically tests, builds and publishes that version. Use `etsdb version`
+or `etsdb --version` to inspect the tag, commit and build time. See the
+[CLI guide](cmd/etsdb/README.md) for downloads and release instructions.
+
+After extracting an archive, run `./etsdb serve` (Windows PowerShell: `.\etsdb.exe serve`).
+
+Alternatively, build and start it from the repository root (Linux / macOS):
+
+```sh
+go build -o etsdb ./cmd/etsdb
+./etsdb serve --data-dir ./data/etsdb --addr 127.0.0.1:8381
+```
+
+Windows PowerShell:
+
+```powershell
+go build -o etsdb.exe ./cmd/etsdb
+.\etsdb.exe serve --data-dir ./data/etsdb --addr 127.0.0.1:8381
+```
+
+For development, run `go run ./cmd/etsdb serve` directly from the repository root. The server runs in the foreground; press Ctrl+C to stop it.
+
+`serve` opens or creates the Store directory. Defaults are `--data-dir ./data/etsdb`, `--addr 127.0.0.1:8381`, and `--shutdown-timeout 30s`. Use `etsdb serve --help` for all flags. Create logical databases through the HTTP API; startup does not create a user database.
+
+#### 2. Check the service
+
+Check health in another terminal (use `curl.exe` in Windows PowerShell):
+
+```sh
+curl --fail http://127.0.0.1:8381/etsdb/api/v1/health
+```
+
+A successful response is `{"status":"ok"}`.
+
+#### 3. Create a database, write, and query
+
+These requests use Bash quoting and line continuations. Run them in order against a new Store:
+
+```sh
+curl --fail -X POST http://127.0.0.1:8381/etsdb/api/v1/databases \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"factory","precision":"ms","retention":"30d"}'
+
+curl --fail -X POST http://127.0.0.1:8381/etsdb/api/v1/databases/factory/write \
+  -H 'Content-Type: application/json' \
+  -d '{"table":"telemetry","tags":{"device_id":"pump-001"},"fields":{"temperature":25.6}}'
+
+curl --fail -X POST http://127.0.0.1:8381/etsdb/api/v1/databases/factory/query \
+  -H 'Content-Type: application/json' \
+  -d '{"table":"telemetry","tags":{"device_id":"pump-001"},"fields":[{"name":"temperature"}]}'
+```
+
+Database creation returns HTTP 201, writing returns HTTP 204, and the query result includes a `temperature` value of `25.6`. Omitting `timestamp` uses the current server time. See the [HTTP API documentation](docs/http-api.md) for the full reference.
+
+The requests above assume a new Store without an initialized administrator. After initialization, add an `Authorization: Bearer <TOKEN>` header to every request. In Studio, connect to `http://127.0.0.1:8381`.
+
+`serve` always uses built-in Store-backed identities. New Stores allow anonymous business access. Connect anonymously in Studio and create the first administrator to enable Bearer authentication; Studio displays the one-time Token and uses it for the current session. You can also initialize locally with `etsdb auth init --data-dir ./data/etsdb --name admin`. Authentication state is persisted in the Store. Manage users, roles and multiple Tokens in Studio without restarting. Embedded applications opt in with `httpapi.Options.UseBuiltinAuth`; custom callbacks remain supported by default. See [identity management](docs/auth.md) and the [CLI guide](cmd/etsdb/README.md). Identity metadata has its own version; enabling it preserves storage format v9.
+
+On interrupt or SIGTERM, the server stops accepting connections, waits up to `--shutdown-timeout` for HTTP requests, then closes the Store. This timeout applies to HTTP shutdown, not storage cleanup. The standalone service does not provide TLS; use an HTTPS reverse proxy for remote access. The existing `backup` and `restore` commands remain available; offline commands require the service using that data directory to be stopped.
+
 ## Data model
 
 ```text
@@ -134,7 +204,7 @@ More tag combinations mean more series and index overhead. Frequently changing v
 
 ## Common operations
 
-These snippets reuse `ctx` and `db` from the quick start.
+These snippets reuse `ctx` and `db` from the embedded quick start.
 
 ### Batch writes
 
@@ -186,27 +256,6 @@ if err != nil {
 Omitting Tags queries all series in the table; results remain grouped by series. Consume each series' Rows before moving to the next series. Both iterators can be consumed only once. See the [query guide](docs/query-guide.md) for more examples of queries, pagination, gap filling, and transformations.
 
 ### Serve an HTTP API
-
-Prebuilt archives are published to GitHub Releases for Windows, Linux and macOS
-(darwin), with amd64 and arm64 variants and SHA-256 checksums. Pushing a tag
-automatically tests, builds and publishes that version. Use `etsdb version`
-or `etsdb --version` to inspect the tag, commit and build time. See the
-[CLI guide](cmd/etsdb/README.md) for downloads and release instructions.
-
-Build the standalone program and start it from the repository root:
-
-```sh
-go build -o etsdb ./cmd/etsdb
-./etsdb serve --data-dir ./data/etsdb --addr 127.0.0.1:8381
-```
-
-On Windows, use `etsdb.exe` as the build output and run `.\etsdb.exe serve`. For development, run `go run ./cmd/etsdb serve` directly.
-
-`serve` opens or creates the Store directory. Defaults are `--data-dir ./data/etsdb`, `--addr 127.0.0.1:8381`, and `--shutdown-timeout 30s`. Use `etsdb serve --help` for all flags. Create logical databases through the HTTP API; startup does not create a user database. Check health at `GET http://127.0.0.1:8381/etsdb/api/v1/health`.
-
-`serve` always uses built-in Store-backed identities. New Stores allow anonymous business access. Connect anonymously in Studio and create the first administrator to enable Bearer authentication; Studio displays the one-time Token and uses it for the current session. You can also initialize locally with `etsdb auth init --data-dir ./data/etsdb --name admin`. Authentication state is persisted in the Store. Manage users, roles and multiple Tokens in Studio without restarting. Embedded applications opt in with `httpapi.Options.UseBuiltinAuth`; custom callbacks remain supported by default. See [identity management](docs/auth.md) and the [CLI guide](cmd/etsdb/README.md). Identity metadata has its own version; enabling it preserves storage format v9.
-
-On interrupt or SIGTERM, the server stops accepting connections, waits up to `--shutdown-timeout` for HTTP requests, then closes the Store. This timeout applies to HTTP shutdown, not storage cleanup. The standalone service does not provide TLS; use an HTTPS reverse proxy for remote access. The existing `backup` and `restore` commands remain available; offline commands require the service using that data directory to be stopped.
 
 To integrate with your own Go service, create a handler with `httpapi.NewHandler(store, httpapi.Options{})` and mount it at `httpapi.PathPrefix` (`/etsdb/api/v1/`). The API supports database creation, writes, batch writes, queries, counts, deletion, and schema operations. Your application manages the listener, TLS, authentication, and authorization.
 

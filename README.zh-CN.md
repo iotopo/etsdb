@@ -2,9 +2,9 @@
 
 [English](README.md) | 简体中文
 
-ETSDB 是基于 Badger v4 的 Go 嵌入式时序数据库，适合工业传感器采样、设备遥测和应用指标。直接在 Go 应用中写入、查询和管理数据，也可以通过内置 HTTP handler 提供网络接口。
+ETSDB 是基于 Badger v4 的 Go 嵌入式时序数据库，适合工业传感器采样、设备遥测和应用指标。既可嵌入 Go 应用中直接写入、查询和管理数据，也可运行独立 HTTP 服务供客户端访问。
 
-**环境要求：Go 1.26 或更高版本。** 应用负责数据目录、配置、日志和服务生命周期。
+**环境要求：嵌入使用或从源码编译需要 Go 1.26 或更高版本；运行预编译程序无需安装 Go。** 嵌入模式由应用负责数据目录、配置、日志和服务生命周期。
 
 ## 主要功能
 
@@ -24,7 +24,11 @@ ETSDB 是基于 Badger v4 的 Go 嵌入式时序数据库，适合工业传感�
 
 ## 快速开始
 
-### 1. 安装
+按使用方式选择：[嵌入模式](#嵌入模式)将 ETSDB 集成到 Go 应用中；[独立模式](#独立模式)运行 HTTP 服务，供 Studio 或其他客户端连接。
+
+### 嵌入模式
+
+#### 1. 安装
 
 在已有 Go 项目中添加依赖：
 
@@ -34,7 +38,7 @@ go get github.com/iotopo/etsdb
 
 如果是新项目，先运行 `go mod init example.com/etsdb-demo`。
 
-### 2. 写入并查询一条数据
+#### 2. 写入并查询一条数据
 
 将下面的代码保存为 `main.go`，运行 `go run .`。示例会在 `./data/edge` 创建数据目录，在 `factory` 数据库中写入一条温度采样，再按设备和时间查询。
 
@@ -115,6 +119,68 @@ func main() {
 
 `CreateDatabaseIfNotExist` 在数据库已存在时沿用已保存的配置。应用只需关闭 Store，Database 句柄不需要单独关闭。
 
+### 独立模式
+
+#### 1. 启动服务
+
+GitHub Releases 提供 Windows、Linux 和 macOS（darwin）的 amd64、arm64 预编译包及 SHA-256 校验文件。推送 tag 后会自动测试、构建并发布对应版本。通过 `etsdb version` 或 `etsdb --version` 查看 tag、提交号和构建时间。下载与发布方法见[命令行说明](cmd/etsdb/README.md)。
+
+解压后运行 `./etsdb serve`（Windows PowerShell 使用 `.\etsdb.exe serve`）即可启动。
+
+也可在仓库根目录从源码编译并启动（Linux / macOS）：
+
+```sh
+go build -o etsdb ./cmd/etsdb
+./etsdb serve --data-dir ./data/etsdb --addr 127.0.0.1:8381
+```
+
+Windows PowerShell：
+
+```powershell
+go build -o etsdb.exe ./cmd/etsdb
+.\etsdb.exe serve --data-dir ./data/etsdb --addr 127.0.0.1:8381
+```
+
+开发时也可以在仓库根目录直接运行 `go run ./cmd/etsdb serve`。服务保持在前台运行，按 Ctrl+C 停止。
+
+`serve` 打开或创建 Store 数据目录，默认参数为 `--data-dir ./data/etsdb`、`--addr 127.0.0.1:8381` 和 `--shutdown-timeout 30s`。通过 `etsdb serve --help` 查看参数。逻辑数据库通过 HTTP API 创建，启动时不自动创建用户数据库。
+
+#### 2. 检查服务
+
+在另一个终端执行健康检查（Windows PowerShell 使用 `curl.exe`）：
+
+```sh
+curl --fail http://127.0.0.1:8381/etsdb/api/v1/health
+```
+
+成功时返回 `{"status":"ok"}`。
+
+#### 3. 建库、写入和查询
+
+以下请求使用 Bash 的单引号和续行语法，在新 Store 上依次执行：
+
+```sh
+curl --fail -X POST http://127.0.0.1:8381/etsdb/api/v1/databases \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"factory","precision":"ms","retention":"30d"}'
+
+curl --fail -X POST http://127.0.0.1:8381/etsdb/api/v1/databases/factory/write \
+  -H 'Content-Type: application/json' \
+  -d '{"table":"telemetry","tags":{"device_id":"pump-001"},"fields":{"temperature":25.6}}'
+
+curl --fail -X POST http://127.0.0.1:8381/etsdb/api/v1/databases/factory/query \
+  -H 'Content-Type: application/json' \
+  -d '{"table":"telemetry","tags":{"device_id":"pump-001"},"fields":[{"name":"temperature"}]}'
+```
+
+建库成功返回 HTTP 201，写入成功返回 HTTP 204，查询结果包含 `temperature` 值 `25.6`。省略 `timestamp` 时使用服务端当前时间。完整接口见 [HTTP API 文档](docs/http-api.zh-CN.md)。
+
+上述请求适用于尚未初始化管理员的新 Store；初始化后，每个请求都需要添加 `Authorization: Bearer <TOKEN>` 请求头。Studio 的连接地址填写 `http://127.0.0.1:8381`。
+
+`serve` 始终接入 Store 内置用户管理。新 Store 默认允许匿名业务访问；在 Studio 中匿名连接后，可创建首个管理员，界面显示一次性 Token 并自动连接。也可用 `etsdb auth init --data-dir ./data/etsdb --name admin` 本地初始化。初始化后要求 Bearer Token，认证状态保存在 Store 中，启动时自动生效。Studio 可在线管理用户、角色和多个 Token，无需重启。嵌入模式通过 `httpapi.Options.UseBuiltinAuth` 可选接入，默认保留宿主自定义回调。详见[身份管理](docs/auth.zh-CN.md)和[命令行说明](cmd/etsdb/README.md)。身份元数据独立版本化，启用后存储格式仍为 v9。
+
+收到中断信号或 SIGTERM 后，服务停止接受新连接，最多等待 `--shutdown-timeout` 让 HTTP 请求完成，再关闭 Store。该超时只限制 HTTP 退出等待时间，不限制存储清理时间。独立服务不包含 TLS，远程访问应通过 HTTPS 反向代理接入。原有 `backup`、`restore` 命令继续可用，离线操作前需停止使用同一数据目录的服务。
+
 ## 理解数据模型
 
 ```text
@@ -134,7 +200,7 @@ Store：一个数据目录，共享存储资源
 
 ## 常用操作
 
-下面的片段沿用快速开始中的 `ctx` 和 `db`。
+下面的片段沿用嵌入模式快速开始中的 `ctx` 和 `db`。
 
 ### 批量写入
 
@@ -186,23 +252,6 @@ if err != nil {
 省略 Tags 时查询该表的所有序列，结果仍按序列分组。读取时应先消费当前序列的 Rows，再进入下一个序列；两个迭代器均只能消费一次。更多查询、分页、填充和变换示例见[查询指南](docs/query-guide.zh-CN.md)。
 
 ### 提供 HTTP 服务
-
-GitHub Releases 提供 Windows、Linux 和 macOS（darwin）的 amd64、arm64 预编译包及 SHA-256 校验文件。推送 tag 后会自动测试、构建并发布对应版本。通过 `etsdb version` 或 `etsdb --version` 查看 tag、提交号和构建时间。下载与发布方法见[命令行说明](cmd/etsdb/README.md)。
-
-在仓库根目录编译并启动独立程序：
-
-```sh
-go build -o etsdb ./cmd/etsdb
-./etsdb serve --data-dir ./data/etsdb --addr 127.0.0.1:8381
-```
-
-Windows 下将编译输出设为 `etsdb.exe`，使用 `.\etsdb.exe serve` 启动。开发时也可以直接运行 `go run ./cmd/etsdb serve`。
-
-`serve` 打开或创建 Store 数据目录，默认参数为 `--data-dir ./data/etsdb`、`--addr 127.0.0.1:8381` 和 `--shutdown-timeout 30s`。通过 `etsdb serve --help` 查看参数。逻辑数据库通过 HTTP API 创建，启动时不自动创建用户数据库。健康检查地址为 `GET http://127.0.0.1:8381/etsdb/api/v1/health`。
-
-`serve` 始终接入 Store 内置用户管理。新 Store 默认允许匿名业务访问；在 Studio 中匿名连接后，可创建首个管理员，界面显示一次性 Token 并自动连接。也可用 `etsdb auth init --data-dir ./data/etsdb --name admin` 本地初始化。初始化后要求 Bearer Token，认证状态保存在 Store 中，启动时自动生效。Studio 可在线管理用户、角色和多个 Token，无需重启。嵌入模式通过 `httpapi.Options.UseBuiltinAuth` 可选接入，默认保留宿主自定义回调。详见[身份管理](docs/auth.zh-CN.md)和[命令行说明](cmd/etsdb/README.md)。身份元数据独立版本化，启用后存储格式仍为 v9。
-
-收到中断信号或 SIGTERM 后，服务停止接受新连接，最多等待 `--shutdown-timeout` 让 HTTP 请求完成，再关闭 Store。该超时只限制 HTTP 退出等待时间，不限制存储清理时间。独立服务不包含 TLS，远程访问应通过 HTTPS 反向代理接入。原有 `backup`、`restore` 命令继续可用，离线操作前需停止使用同一数据目录的服务。
 
 也可以在自己的 Go 服务中使用 `httpapi.NewHandler(store, httpapi.Options{})`，将 handler 挂载到 `httpapi.PathPrefix`（`/etsdb/api/v1/`）。支持建库、写入、批量写入、查询、计数、删除和 schema 等操作；宿主负责监听、TLS 和认证权限。
 
