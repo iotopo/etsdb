@@ -69,7 +69,9 @@ def main() -> int:
             writes_per_second = "—"
             queries_per_second = "—"
             rows_per_second = "—"
-            if ns_per_op > 0 and (name.startswith("BenchmarkWrite/") or name.startswith("BenchmarkPartitionWrite")):
+            if "samples/s" in values:
+                writes_per_second = f"{float(values['samples/s']):.3g}"
+            elif ns_per_op > 0 and (name.startswith("BenchmarkWrite/") or name.startswith("BenchmarkPartitionWrite")):
                 batch = re.search(r"batch=(\d+)", name)
                 samples_per_op = int(batch.group(1)) if batch else 1
                 writes_per_second = f"{samples_per_op * 1e9 / ns_per_op:.3g}"

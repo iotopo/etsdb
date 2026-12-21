@@ -20,7 +20,32 @@ ETSDB is an embedded time-series database for Go, built on Badger v4. It is desi
 | Primary–replica replication | Synchronization, planned switchover, and failover; see the [replication guide](docs/replication.md) |
 | Monitoring | Live Store and Database statistics, plus historical operational metrics stored in a system database |
 
-Compression reference: in historical synthetic benchmarks, the columnar layout reduced file sizes by approximately **70%–75%** compared with a row-oriented layout. Actual results depend on your data. See the [benchmark report](specs/benchmarks/compact-p0/README.md).
+## Benchmarks
+
+Measured through the public Go API: Intel Core Ultra 9 285H (16 logical CPUs), 63.5 GiB RAM, NVMe SSD, Windows 11 / amd64, Go 1.26.0. Production source: `6a28a0e`. Synchronous writes enabled; background ETSDB compaction and monitoring disabled. Each case ran 10 times with `-benchtime=3s`; results show medians and observed min–max ranges.
+
+| Scenario | Workload | Median | Observed range |
+| --- | --- | ---: | ---: |
+| Single-point write | 1 series, 1 point/call | 32,068 points/s | 24,715–35,545 points/s |
+| Batch write | 1 series, 100 points/batch | 394,421 points/s | 311,613–432,633 points/s |
+| Multi-series batch write | 64 series round-robin, 100 points/batch | 62,946 points/s | 55,809–77,065 points/s |
+| Query | 1 series, 1,024 returned rows | 0.101 ms/query | 0.085–0.132 ms/query |
+| Query | 8 series, 8,192 returned rows | 0.703 ms/query | 0.691–0.714 ms/query |
+| Query | 64 series, 65,536 returned rows | 16.414 ms/query | 16.159–17.637 ms/query |
+
+Each point contains a timestamp and two fields. Queries project one field and fully consume results after cache warm-up. Write timing excludes explicit compaction; query fixtures are compacted before timing. These measure foreground embedded API calls, not HTTP capacity or sustained ingestion alongside background maintenance.
+
+A separate [batch-size sweep](specs/benchmarks/batch-size-20261221.md) covers 1–5,000 points/batch with 1 or 64 series. Larger batches reduced allocations per point, but throughput did not increase monotonically; compare batch duration as well as points/s when choosing a size.
+
+In a separate storage test, 65,536 single-series points occupied a median **2.06 MiB, or 32.94 bytes/point**, across the entire Store directory after compaction and clean close (10 runs). This includes indexes and management files. It measures file lengths rather than peak online usage or allocated filesystem blocks; results depend on data distribution and series count.
+
+Reproduce read/write measurements from the repository root (requires Go and Python 3):
+
+```sh
+python scripts/benchmark_report.py --packages . --bench '^BenchmarkReadme' --benchtime 3s --count 10
+```
+
+See the [benchmark report](specs/benchmarks/readme-20261221.md) for full conditions, every run, and storage commands, or the [benchmark index](specs/benchmarks/README.md) for other workloads.
 
 ## Quick start
 
