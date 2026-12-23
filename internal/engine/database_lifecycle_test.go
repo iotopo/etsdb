@@ -380,6 +380,35 @@ func TestRetentionPagedResumeAndTimeIndex(t *testing.T) {
 	if !d.retentionPending.Load() {
 		t.Fatal("small-budget pass unexpectedly finished")
 	}
+	meta := testIdentify(d, "t", nil)
+	base := windowBase(meta.Key, windowStart(d.clock.encode(at), d.state.windowTicks))
+	var manifest windowManifest
+	if e := d.db().View(func(tx *namespaceTxn) error { return getObject(tx, "w/"+base, &manifest) }); e != nil {
+		t.Fatal(e)
+	}
+	if !manifest.Deleting {
+		t.Fatal("partially cleaned window was not tombstoned")
+	}
+	fields, e := d.state.schemaID(meta.TableID)
+	if e != nil {
+		t.Fatal(e)
+	}
+	rows := 0
+	for _, e := range d.readWindow(t.Context(), meta, "w/"+base, d.clock.encode(at), d.clock.encode(at), false, fields) {
+		if e != nil {
+			t.Fatal(e)
+		}
+		rows++
+	}
+	if rows != 0 {
+		t.Fatalf("partially cleaned window returned %d rows", rows)
+	}
+	if e := d.db().Update(func(tx *namespaceTxn) error { return tx.Set([]byte("q/"+base), nil) }); e != nil {
+		t.Fatal(e)
+	}
+	if e := d.Compact(t.Context()); e != nil {
+		t.Fatalf("compaction followed tombstoned window: %v", e)
+	}
 	root := s.root
 	if e := s.Close(t.Context()); e != nil {
 		t.Fatal(e)

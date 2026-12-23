@@ -326,14 +326,25 @@ func (d *Database) eraseWindowPage(ctx context.Context, base, index string) (boo
 	cfg := d.owner.cleanupConfig()
 	done := false
 	e := d.backend.update(ctx, func(tx *namespaceTxn) error {
+		var manifest windowManifest
+		if e := getObject(tx, "w/"+base, &manifest); e != nil {
+			return e
+		}
+		manifest.Deleting = true
+		if e := putObject(tx, "w/"+base, manifest); e != nil {
+			return e
+		}
 		count, bytes := 0, 0
+		budgeted := false
+	physical:
 		for _, prefix := range []string{"d/" + base + "/", "p/" + base + "/", "b/" + base + "/"} {
 			it := tx.NewIterator(badger.DefaultIteratorOptions)
 			for it.Seek([]byte(prefix)); it.ValidForPrefix([]byte(prefix)); it.Next() {
 				k := it.Item().KeyCopy(nil)
 				if count >= cfg.MaxKeys || int64(bytes) >= cfg.MaxBytes {
+					budgeted = true
 					it.Close()
-					return nil
+					break physical
 				}
 				bytes += len(k)
 				count++
@@ -343,6 +354,11 @@ func (d *Database) eraseWindowPage(ctx context.Context, base, index string) (boo
 				}
 			}
 			it.Close()
+		}
+		// Keep a tombstoned manifest until every physical key is gone. Readers
+		// and compaction skip it while subsequent pages remove the old blocks.
+		if budgeted {
+			return nil
 		}
 		for _, k := range []string{"w/" + base, "q/" + base, "j/" + base, index} {
 			if e := tx.Delete([]byte(k)); e != nil {

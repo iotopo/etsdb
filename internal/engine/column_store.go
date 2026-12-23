@@ -45,6 +45,7 @@ type windowManifest struct {
 	Blocks       uint32
 	Updated      int64
 	Dirty        bool
+	Deleting     bool
 	TableID      string
 }
 type columnSummary struct {
@@ -337,6 +338,9 @@ func (s *Database) readWindowMode(ctx context.Context, m seriesMeta, key string,
 		}
 		defer func() { s.columns.mu.Lock(); s.columns.pins--; s.columns.mu.Unlock() }()
 		defer points.Close()
+		if manifest.Deleting {
+			return
+		}
 		if manifest.Dirty {
 			aggregation = nil
 		}
@@ -376,7 +380,7 @@ func (s *Database) mergeWindowMode(ctx context.Context, m seriesMeta, base strin
 
 func (s *Database) mergeWindowWithDeletes(ctx context.Context, base string, manifest windowManifest, visible uint64, from, to int64, reverse bool, fields []FieldSchema, materialize bool, deletes deleteIndex, points *pointDeleteCursor, aggregation ...*Query) iter.Seq2[diskRow, error] {
 	return func(yield func(diskRow, error) bool) {
-		if deletes.covers(from, to, manifest.LastWrite) {
+		if manifest.Deleting || deletes.covers(from, to, manifest.LastWrite) {
 			return
 		}
 		hasDeletes := len(deletes) > 0 || points != nil
@@ -489,13 +493,27 @@ func (s *Database) blockRows(ctx context.Context, base string, manifest windowMa
 			}
 			prefix := blockPrefix(base, manifest.Gen) + fmt.Sprintf("%08x/", i)
 			var h blockHeader
-			e := s.db().view(ctx, func(tx *namespaceTxn) error { return getObject(tx, prefix+"h", &h) })
+			headerKey := prefix + "h"
+			var header []byte
+			e := s.db().view(ctx, func(tx *namespaceTxn) error {
+				var err error
+				header, err = getBytes(tx, headerKey)
+				return err
+			})
+			if errors.Is(e, badger.ErrKeyNotFound) {
+				yield(diskRow{}, fmt.Errorf("missing column block header key=%s gen=%d block=%08x: %w", headerKey, manifest.Gen, i, ErrInvalidDatabase))
+				return
+			}
 			if e != nil {
-				yield(diskRow{}, e)
+				yield(diskRow{}, fmt.Errorf("read column block header key=%s gen=%d block=%08x: %w", headerKey, manifest.Gen, i, e))
+				return
+			}
+			if e = decodeMsg(header, &h); e != nil {
+				yield(diskRow{}, fmt.Errorf("decode column block header key=%s gen=%d block=%08x: %w", headerKey, manifest.Gen, i, e))
 				return
 			}
 			if h.Rows <= 0 || h.Rows > column.MaxRows {
-				yield(diskRow{}, ErrInvalidDatabase)
+				yield(diskRow{}, fmt.Errorf("invalid column block header key=%s gen=%d block=%08x: rows=%d max=%d: %w", headerKey, manifest.Gen, i, h.Rows, column.MaxRows, ErrInvalidDatabase))
 				return
 			}
 			if h.Max < from || h.Min > to {
@@ -518,7 +536,10 @@ func (s *Database) blockRows(ctx context.Context, base string, manifest windowMa
 				}
 				v, e := column.Decode(b, max(64<<20, len(b)*1024))
 				if e == nil && len(v) != h.Rows {
-					return nil, ErrInvalidDatabase
+					return nil, fmt.Errorf("invalid column block %s: decoded rows=%d header rows=%d: %w", key, len(v), h.Rows, ErrInvalidDatabase)
+				}
+				if e != nil {
+					return nil, fmt.Errorf("decode column block %s (rows=%d): %w", key, h.Rows, e)
 				}
 				if e == nil {
 					s.state.cache.put(s.columns, key, v)

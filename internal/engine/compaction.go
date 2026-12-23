@@ -230,6 +230,9 @@ func (s *Database) compactWindows(ctx context.Context, owner *Database, force bo
 		if !force {
 			s.columns.scanAfter = key
 		}
+		if manifest.Deleting {
+			continue
+		}
 		if !manifest.Dirty && !deleteDirty {
 			continue
 		}
@@ -303,6 +306,10 @@ func (s *Database) compactWindow(ctx context.Context, owner *Database, m seriesM
 		}
 		if e := getObject(tx, "w/"+base, &old); e != nil {
 			return e
+		}
+		if old.Deleting {
+			already = true
+			return nil
 		}
 		current, e := revision(tx)
 		if e != nil {

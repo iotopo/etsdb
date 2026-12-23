@@ -256,13 +256,13 @@ func openStoreContextMonitoring(openCtx context.Context, path string, opts Optio
 		i, e := tx.Get([]byte{1})
 		if errors.Is(e, badger.ErrKeyNotFound) {
 			if mode == modeOpen {
-				return ErrInvalidDatabase
+				return fmt.Errorf("storage format marker key=01 is missing: %w", ErrInvalidDatabase)
 			}
 			it := tx.NewIterator(badger.DefaultIteratorOptions)
 			defer it.Close()
 			it.Rewind()
 			if it.Valid() {
-				return ErrInvalidDatabase
+				return fmt.Errorf("storage format marker key=01 is missing from a non-empty store: %w", ErrInvalidDatabase)
 			}
 			return tx.Set([]byte{1}, []byte{storageVersion})
 		}
@@ -520,6 +520,7 @@ func (s *Store) createDatabasePrepared(ctx context.Context, name string, o Datab
 			return fmt.Errorf("database ID exhausted")
 		}
 		r.ID = n + 1
+		s.logger.Infof("catalog create: begin name=%q id=%d previous_sequence=%d", name, r.ID, n)
 		if prepare != nil {
 			if err := prepare(DatabaseInfo{ID: r.ID, Name: r.Name, Options: r.Options, State: r.State, ExpiredBefore: r.Floor, System: r.System}); err != nil {
 				return err
@@ -530,16 +531,21 @@ func (s *Store) createDatabasePrepared(ctx context.Context, name string, o Datab
 			return e
 		}
 		if e = tx.Set([]byte{4}, binary.BigEndian.AppendUint64(nil, r.ID)); e != nil {
-			return e
+			return fmt.Errorf("catalog create: stage sequence id=%d: %w", r.ID, e)
 		}
 		if e = tx.Set(databaseNameKey(name), binary.BigEndian.AppendUint64(nil, r.ID)); e != nil {
-			return e
+			return fmt.Errorf("catalog create: stage name index name=%q id=%d: %w", name, r.ID, e)
 		}
-		return tx.Set(databaseMetaKey(r.ID), b)
+		if e = tx.Set(databaseMetaKey(r.ID), b); e != nil {
+			return fmt.Errorf("catalog create: stage database record name=%q id=%d: %w", name, r.ID, e)
+		}
+		return nil
 	})
 	if e != nil {
+		s.logger.Errorf("catalog create: transaction failed name=%q id=%d: %v", name, r.ID, e)
 		return nil, e
 	}
+	s.logger.Infof("catalog create: committed name=%q id=%d", name, r.ID)
 	d, e := s.newDatabase(r)
 	if e != nil {
 		return nil, e
@@ -791,6 +797,7 @@ func (s *Store) closeGeneration(ctx context.Context) error {
 func (s *Store) validateCatalog() error {
 	return s.engine.View(func(tx *badger.Txn) error {
 		var sequence uint64
+		sequencePresent := true
 		i, e := tx.Get([]byte{4})
 		if e == nil {
 			b, e := i.ValueCopy(nil)
@@ -798,10 +805,13 @@ func (s *Store) validateCatalog() error {
 				return e
 			}
 			if len(b) != 8 {
+				s.logger.Errorf("catalog open: invalid database ID sequence key=04 value_length=%d", len(b))
 				return ErrInvalidDatabase
 			}
 			sequence = decodeUint64(b)
-		} else if !errors.Is(e, badger.ErrKeyNotFound) {
+		} else if errors.Is(e, badger.ErrKeyNotFound) {
+			sequencePresent = false
+		} else {
 			return e
 		}
 		ids := map[uint64]bool{}
@@ -813,7 +823,11 @@ func (s *Store) validateCatalog() error {
 			if e := itAll.Item().Value(func(b []byte) error { return json.Unmarshal(b, &r) }); e != nil {
 				return e
 			}
-			if r.ID == 0 || r.ID > sequence || (r.State != "active" && r.State != "deleted" && r.State != "deleting") {
+			if r.ID == 0 || (sequencePresent && r.ID > sequence) || (r.State != "active" && r.State != "deleted" && r.State != "deleting") {
+				return ErrInvalidDatabase
+			}
+			if !sequencePresent {
+				s.logger.Errorf("catalog open: database ID sequence key=04 is missing")
 				return ErrInvalidDatabase
 			}
 			if r.State == "active" {
