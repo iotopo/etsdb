@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"os/exec"
@@ -10,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/dgraph-io/badger/v4"
 )
 
 func columnTestStore(t *testing.T) *Database {
@@ -282,6 +285,261 @@ func TestColumnCrashRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestPublishedGenerationIsValidatedBeforeRetiringOldData(t *testing.T) {
+	for _, first := range []bool{false, true} {
+		for _, writePhase := range []string{"none", "frozen", "published"} {
+			t.Run(fmt.Sprintf("first=%v/write=%s", first, writePhase), func(t *testing.T) {
+				s := columnTestStore(t)
+				ctx := t.Context()
+				at := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+				write := func(n int) {
+					t.Helper()
+					if err := s.Write(ctx, "t", nil, at.Add(time.Duration(n)*time.Second), map[string]any{"n": n}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for i := 0; i < 8; i++ {
+					write(i)
+				}
+				if !first {
+					if err := s.Compact(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				write(8)
+				before := scheduleManifest(t, s, at, func(m *windowManifest) {
+					m.PendingSince = time.Now().Add(-11 * time.Minute).UnixNano()
+				})
+				meta := identifyID("t", s.state.resolveTable("t"), nil)
+				base := windowBase(meta.Key, windowStart(s.clock.encode(at), s.state.windowTicks))
+				corrupted, wrote := false, false
+				s.state.compactionHook = func(phase string) {
+					if phase == writePhase && !wrote {
+						wrote = true
+						write(9)
+					}
+					if phase != "published" || corrupted {
+						return
+					}
+					corrupted = true
+					if err := s.db().update(ctx, func(tx *namespaceTxn) error {
+						var manifest windowManifest
+						if err := getObject(tx, "w/"+base, &manifest); err != nil {
+							return err
+						}
+						return tx.Delete([]byte(blockPrefix(base, manifest.Gen) + "00000000/h"))
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := s.Compact(ctx); err != nil {
+					t.Fatalf("compaction did not recover from an incomplete published generation: %v", err)
+				}
+				s.state.compactionHook = nil
+				if !corrupted || wrote != (writePhase != "none") {
+					t.Fatal("compaction did not reach the requested test phases")
+				}
+				after := scheduleManifest(t, s, at, nil)
+				wantRows := 9
+				wantPending := before.PendingRows
+				if wrote {
+					wantRows++
+					wantPending++
+				}
+				if after.Gen != before.Gen || !after.Dirty || after.PendingRows < wantPending || after.PendingBytes < before.PendingBytes || after.PendingSince != before.PendingSince {
+					t.Fatalf("rollback lost pending work: before=%+v after=%+v", before, after)
+				}
+				if err := s.db().view(ctx, func(tx *namespaceTxn) error {
+					_, err := tx.Get([]byte("q/" + base))
+					return err
+				}); err != nil {
+					t.Fatalf("rollback did not requeue the window: %v", err)
+				}
+				rows, err := s.queryPoints(&Query{Table: "t"})
+				if err != nil || len(rows) != wantRows {
+					t.Fatalf("rollback did not preserve readable rows: rows=%d want=%d err=%v", len(rows), wantRows, err)
+				}
+				if err := s.compactColumns(ctx, false); err != nil {
+					t.Fatal(err)
+				}
+				after = scheduleManifest(t, s, at, nil)
+				if after.Dirty || after.PendingRows != 0 || after.PendingBytes != 0 || after.PendingSince != 0 || after.PackedRows != uint64(wantRows) {
+					t.Fatalf("requeued window did not finish background compaction: %+v", after)
+				}
+				if err := s.db().view(ctx, func(tx *namespaceTxn) error {
+					for _, prefix := range []string{"q/", "j/"} {
+						if _, err := tx.Get([]byte(prefix + base)); !errors.Is(err, badger.ErrKeyNotFound) {
+							return fmt.Errorf("unfinished %s: %v", prefix, err)
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	}
+}
+
+type columnValidationErrorContext struct {
+	context.Context
+	failure error
+}
+
+func (c columnValidationErrorContext) Err() error {
+	if c.Context.Err() != nil {
+		return c.failure
+	}
+	return nil
+}
+
+func TestColumnRecoveryValidationCancellationPreservesPublishedJob(t *testing.T) {
+	for _, phase := range []string{"validate-published", "validate-rollback"} {
+		for _, failure := range []error{context.Canceled, context.DeadlineExceeded} {
+			t.Run(phase+"/"+failure.Error(), func(t *testing.T) {
+				s := columnTestStore(t)
+				at := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+				if err := s.Write(t.Context(), "t", nil, at, map[string]any{"n": 1}); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Compact(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Write(t.Context(), "t", nil, at.Add(time.Second), map[string]any{"n": 2}); err != nil {
+					t.Fatal(err)
+				}
+				meta := identifyID("t", s.state.resolveTable("t"), nil)
+				base := windowBase(meta.Key, windowStart(s.clock.encode(at), s.state.windowTicks))
+				parent, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				ctx := columnValidationErrorContext{Context: parent, failure: failure}
+				var published windowManifest
+				var publishedJob columnJob
+				canceled := false
+				s.state.compactionHook = func(current string) {
+					if current == "published" {
+						if err := s.db().update(t.Context(), func(tx *namespaceTxn) error {
+							if err := getObject(tx, "w/"+base, &published); err != nil {
+								return err
+							}
+							if err := getObject(tx, "j/"+base, &publishedJob); err != nil {
+								return err
+							}
+							if phase == "validate-rollback" {
+								return tx.Delete([]byte(blockPrefix(base, published.Gen) + "00000000/h"))
+							}
+							return nil
+						}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if current == phase {
+						canceled = true
+						cancel()
+					}
+				}
+				err := s.Compact(ctx)
+				s.state.compactionHook = nil
+				if !canceled || !errors.Is(err, failure) || errors.Is(err, ErrInvalidDatabase) {
+					t.Fatalf("validation cancellation was treated as corruption: canceled=%v err=%v", canceled, err)
+				}
+				if err := s.db().view(t.Context(), func(tx *namespaceTxn) error {
+					var manifest windowManifest
+					var job columnJob
+					if err := getObject(tx, "w/"+base, &manifest); err != nil {
+						return err
+					}
+					if err := getObject(tx, "j/"+base, &job); err != nil {
+						return err
+					}
+					if !reflect.DeepEqual(manifest, published) || !reflect.DeepEqual(job, publishedJob) {
+						return fmt.Errorf("cancellation changed published state: manifest=%+v job=%+v", manifest, job)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Compact(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				rows, err := s.queryPoints(&Query{Table: "t"})
+				if err != nil || len(rows) != 2 {
+					t.Fatalf("retry lost rows: rows=%d err=%v", len(rows), err)
+				}
+			})
+		}
+	}
+}
+
+func TestIncompletePublishedGenerationAfterReclaimStartFailsClosed(t *testing.T) {
+	s := columnTestStore(t)
+	ctx := t.Context()
+	at := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+	if err := s.Write(ctx, "t", nil, at, map[string]any{"n": 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Compact(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Write(ctx, "t", nil, at.Add(time.Second), map[string]any{"n": 2}); err != nil {
+		t.Fatal(err)
+	}
+	injected := false
+	s.state.compactionHook = func(phase string) {
+		if phase != "published" || injected {
+			return
+		}
+		injected = true
+		if err := s.db().update(ctx, func(tx *namespaceTxn) error {
+			it := tx.NewIterator(badger.DefaultIteratorOptions)
+			defer it.Close()
+			it.Seek([]byte("w/"))
+			base := string(it.Item().Key()[len("w/"):])
+			var manifest windowManifest
+			if err := getObject(tx, "w/"+base, &manifest); err != nil {
+				return err
+			}
+			var job columnJob
+			if err := getObject(tx, "j/"+base, &job); err != nil {
+				return err
+			}
+			job.ReclaimStarted = true
+			if err := putObject(tx, "j/"+base, job); err != nil {
+				return err
+			}
+			return tx.Delete([]byte(blockPrefix(base, manifest.Gen) + "00000000/h"))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := s.Compact(ctx)
+	s.state.compactionHook = nil
+	if err == nil || !injected {
+		t.Fatalf("expected fail-closed recovery; injected=%v err=%v", injected, err)
+	}
+	if err := s.db().view(ctx, func(tx *namespaceTxn) error {
+		it := tx.NewIterator(badger.DefaultIteratorOptions)
+		defer it.Close()
+		it.Seek([]byte("w/"))
+		base := string(it.Item().Key()[len("w/"):])
+		var manifest windowManifest
+		if err := getObject(tx, "w/"+base, &manifest); err != nil {
+			return err
+		}
+		var job columnJob
+		if err := getObject(tx, "j/"+base, &job); err != nil {
+			return err
+		}
+		if !job.ReclaimStarted || !job.Published || manifest.Gen != job.New {
+			return fmt.Errorf("recovery changed state after reclaim started: manifest=%+v job=%+v", manifest, job)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestColumnIntegerAggregatesAndOverflow(t *testing.T) {
 	s := columnTestStore(t)
 	at := time.Now().UTC()

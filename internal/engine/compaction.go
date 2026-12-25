@@ -15,10 +15,13 @@ import (
 )
 
 type columnJob struct {
-	Base      string
-	Old, New  uint64
-	Through   uint64
-	Published bool
+	Base                string
+	Old, New            uint64
+	Through             uint64
+	Published           bool
+	ReclaimStarted      bool
+	OldManifestCaptured bool
+	OldManifest         windowManifest
 }
 type CompactionStats struct {
 	DeferredWindows, PressureWindows, MaxDelayWindows                       uint64
@@ -325,6 +328,8 @@ func (s *Database) compactWindow(ctx context.Context, owner *Database, m seriesM
 			return e
 		}
 		job.Old, job.New = old.Gen, gen
+		job.OldManifestCaptured = true
+		job.OldManifest = old
 		return putObject(tx, "j/"+base, job)
 	})
 	if e == nil && !already {
@@ -529,6 +534,12 @@ func (s *Database) compactWindow(ctx context.Context, owner *Database, m seriesM
 		return e
 	}
 	finishBuild()
+	// Do not make a generation visible until every header and column can be
+	// read back from Badger. Staging may span transactions; the manifest is the
+	// publication point and must only name a complete generation.
+	if e = s.validateColumnGeneration(ctx, base, job.New, blocks); e != nil {
+		return fmt.Errorf("validate staged column generation %s gen=%d: %w", base, job.New, e)
+	}
 	publishStarted := time.Now()
 	s.columns.mu.Lock()
 	e = s.db().update(ctx, func(tx *namespaceTxn) error {
@@ -588,6 +599,62 @@ func (s *Database) compactWindow(ctx context.Context, owner *Database, m seriesM
 	}
 	return s.recoverColumnJobs(ctx)
 }
+
+// validateColumnGeneration reads every staged key through Badger and verifies
+// the block structure before a manifest can publish it. This catches failed
+// or incomplete staging while the old generation is still authoritative.
+func (s *Database) validateColumnGeneration(ctx context.Context, base string, gen uint64, blocks uint32) error {
+	for i := uint32(0); i < blocks; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		prefix := blockPrefix(base, gen) + fmt.Sprintf("%08x/", i)
+		var h blockHeader
+		if err := s.db().view(ctx, func(tx *namespaceTxn) error {
+			b, err := getBytes(tx, prefix+"h")
+			if err != nil {
+				return err
+			}
+			return decodeMsg(b, &h)
+		}); err != nil {
+			return fmt.Errorf("block %08x header: %w", i, err)
+		}
+		if h.Rows <= 0 || h.Rows > column.MaxRows || h.Min > h.Max || len(h.Fields) != len(h.Stats) || len(h.Fields) != len(h.Nulls) {
+			return fmt.Errorf("block %08x has invalid header: %w", i, ErrInvalidDatabase)
+		}
+		for _, suffix := range []string{"t", "r"} {
+			if err := s.validateStagedColumn(ctx, prefix+suffix, h.Rows); err != nil {
+				return fmt.Errorf("block %08x column %s: %w", i, suffix, err)
+			}
+		}
+		for _, id := range h.Fields {
+			if err := s.validateStagedColumn(ctx, prefix+fmt.Sprintf("f/%08x", id), h.Rows); err != nil {
+				return fmt.Errorf("block %08x field %08x: %w", i, id, err)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Database) validateStagedColumn(ctx context.Context, key string, rows int) error {
+	var b []byte
+	if err := s.db().view(ctx, func(tx *namespaceTxn) error {
+		var err error
+		b, err = getBytes(tx, key)
+		return err
+	}); err != nil {
+		return err
+	}
+	values, err := column.Decode(b, max(64<<20, len(b)*1024))
+	if err != nil {
+		return err
+	}
+	if len(values) != rows {
+		return fmt.Errorf("decoded rows=%d header rows=%d: %w", len(values), rows, ErrInvalidDatabase)
+	}
+	return nil
+}
+
 func (s *Database) recoverColumnJobs(ctx context.Context) error {
 	defer timeReclaim(ctx)()
 	for {
@@ -619,6 +686,102 @@ func (s *Database) recoverColumnJobs(ctx context.Context) error {
 		}
 		if !found {
 			return nil
+		}
+		if job.Published {
+			var current windowManifest
+			e = s.db().view(ctx, func(tx *namespaceTxn) error {
+				return getObject(tx, "w/"+job.Base, &current)
+			})
+			if e != nil {
+				return e
+			}
+			if current.Gen != job.New {
+				return fmt.Errorf("published compaction job does not match window %s: %w", job.Base, ErrInvalidDatabase)
+			}
+			if s.state.compactionHook != nil {
+				s.state.compactionHook("validate-published")
+			}
+			if e = s.validateColumnGeneration(ctx, job.Base, job.New, current.Blocks); e != nil {
+				if errors.Is(e, context.Canceled) || errors.Is(e, context.DeadlineExceeded) {
+					return e
+				}
+				if job.ReclaimStarted {
+					return fmt.Errorf("published generation %d is incomplete after old-data reclamation started; preserving compaction job: %w", job.New, e)
+				}
+				if !job.OldManifestCaptured {
+					return fmt.Errorf("published generation %d is incomplete and the compaction job has no rollback snapshot; preserving compaction job: %w", job.New, e)
+				}
+				// The old generation is the rollback copy. Keep it authoritative and
+				// only discard the damaged new generation after confirming the old
+				// one is still complete.
+				if job.OldManifest.Gen != job.Old {
+					return fmt.Errorf("published generation %d is incomplete and the prior generation metadata is unavailable; preserving compaction job: %w", job.New, ErrInvalidDatabase)
+				}
+				if s.state.compactionHook != nil {
+					s.state.compactionHook("validate-rollback")
+				}
+				if oldErr := s.validateColumnGeneration(ctx, job.Base, job.OldManifest.Gen, job.OldManifest.Blocks); oldErr != nil {
+					if errors.Is(oldErr, context.Canceled) || errors.Is(oldErr, context.DeadlineExceeded) {
+						return oldErr
+					}
+					return fmt.Errorf("published generation %d is incomplete (%v), and rollback generation %d is incomplete (%v): %w", job.New, e, job.OldManifest.Gen, oldErr, ErrInvalidDatabase)
+				}
+				if rollbackErr := s.db().update(ctx, func(tx *namespaceTxn) error {
+					var latest windowManifest
+					if err := getObject(tx, "w/"+job.Base, &latest); err != nil {
+						return err
+					}
+					if latest.Gen != job.New {
+						return fmt.Errorf("window generation changed during rollback")
+					}
+					latest.Gen = job.OldManifest.Gen
+					latest.Through = job.OldManifest.Through
+					latest.Blocks = job.OldManifest.Blocks
+					latest.PackedRows = job.OldManifest.PackedRows
+					// Publication may have cleared the old pending counters, while
+					// concurrent writes may already have added new ones. Conservatively
+					// add the snapshot back; overcounting only schedules compaction sooner.
+					latest.PendingRows += job.OldManifest.PendingRows
+					latest.PendingBytes += job.OldManifest.PendingBytes
+					if since := job.OldManifest.PendingSince; since != 0 && (latest.PendingSince == 0 || since < latest.PendingSince) {
+						latest.PendingSince = since
+					}
+					latest.Dirty = true
+					job.Published = false
+					if err := putObject(tx, "w/"+job.Base, latest); err != nil {
+						return err
+					}
+					if err := tx.Set([]byte("q/"+job.Base), nil); err != nil {
+						return err
+					}
+					return putObject(tx, "j/"+job.Base, job)
+				}); rollbackErr != nil {
+					return fmt.Errorf("rollback incomplete generation: %w", rollbackErr)
+				}
+				continue
+			}
+			if !job.ReclaimStarted {
+				// Publish this phase before deleting any old blocks or deltas. After
+				// this commit a failed new generation must fail closed: the old copy
+				// may already be only partially present.
+				if e = s.db().update(ctx, func(tx *namespaceTxn) error {
+					var latest columnJob
+					if err := getObject(tx, "j/"+job.Base, &latest); err != nil {
+						return err
+					}
+					if !latest.Published || latest.New != job.New {
+						return fmt.Errorf("compaction job changed before reclaim")
+					}
+					latest.ReclaimStarted = true
+					if err := putObject(tx, "j/"+job.Base, latest); err != nil {
+						return err
+					}
+					job = latest
+					return nil
+				}); e != nil {
+					return e
+				}
+			}
 		}
 		gen := job.New
 		if job.Published {
