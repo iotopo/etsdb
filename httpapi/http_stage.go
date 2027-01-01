@@ -2,16 +2,29 @@ package httpapi
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 )
 
-func stagingRoot() (string, error) {
+func stagingRoot(configured string) (string, error) {
+	if configured != "" {
+		root, err := filepath.Abs(configured)
+		if err != nil {
+			return "", fmt.Errorf("resolve HTTP staging directory: %w", err)
+		}
+		if err := os.MkdirAll(root, 0700); err != nil {
+			return "", fmt.Errorf("create HTTP staging directory: %w", err)
+		}
+		return root, nil
+	}
 	cache, err := os.UserCacheDir()
 	if err != nil {
-		return "", err
+		// Service accounts and containers may have no home or user cache.
+		// Keep a stable path so retained backups can still be recovered.
+		cache = os.TempDir()
 	}
 	return filepath.Join(cache, "etsdb", "http-staging"), nil
 }

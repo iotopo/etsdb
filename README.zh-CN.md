@@ -206,6 +206,10 @@ curl --fail -X POST http://127.0.0.1:8381/etsdb/api/v1/databases/factory/query \
 
 收到中断信号或 SIGTERM 后，服务停止接受新连接，最多等待 `--shutdown-timeout` 让 HTTP 请求完成，再关闭 Store。该超时只限制 HTTP 退出等待时间，不限制存储清理时间。独立服务不包含 TLS，远程访问应通过 HTTPS 反向代理接入。原有 `backup`、`restore` 命令继续可用，离线操作前需停止使用同一数据目录的服务。
 
+HTTP 服务（包括嵌入式 `httpapi.NewHandler`）使用用户缓存目录下的 `etsdb/http-staging` 暂存备份、恢复上传文件，并保留异步备份文件和任务元数据。Linux 默认使用 `$XDG_CACHE_HOME`，未设置时使用 `$HOME/.cache`；无法获取用户缓存目录时回退到系统临时目录。服务账户需对暂存位置有读写权限，并预留备份/恢复所需磁盘空间。Linux 部署建议在服务或容器环境中设置 `XDG_CACHE_HOME` 为可写的绝对路径，例如 `/var/cache/etsdb`（最终暂存路径为 `/var/cache/etsdb/etsdb/http-staging`）。重启后恢复保留的异步备份需要保持暂存路径不变，外部清理该目录会移除备份文件。普通读写和查询不使用此目录，但 handler 初始化时会检查它。清理及保留规则见 [HTTP API 文档](docs/http-api.zh-CN.md#gui-管理接口)。
+
+可通过 `etsdb serve --staging-dir /var/lib/etsdb-staging` 或嵌入模式的 `httpapi.Options{StagingDir: "/var/lib/etsdb-staging"}` 显式指定暂存根目录，优先于上述默认规则。指定路径直接使用，不追加 `etsdb/http-staging`；相对路径在创建 handler 时解析，不存在时自动创建，路径无效时返回错误。部署示例和参数见[命令行说明](cmd/etsdb/README.md#http-暂存目录)。
+
 ## 理解数据模型
 
 ```text

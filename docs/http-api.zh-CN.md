@@ -27,6 +27,8 @@ server := &http.Server{
 
 可选配置：
 
+通过 `httpapi.Options.StagingDir` 显式指定备份/恢复暂存根目录，例如 `httpapi.Options{StagingDir: "/var/lib/etsdb-staging"}`。指定路径直接使用，不再追加 `etsdb/http-staging`；相对路径在创建 handler 时相对于工作目录解析，不存在的目录自动创建，权限为 `0700`（受 umask 影响，仅适用于支持该权限的平台）。显式路径无效时返回错误，不回退。空值依次使用用户缓存目录、系统临时目录。独立服务对应参数为 `etsdb serve --staging-dir /var/lib/etsdb-staging`。配置后，下文的暂存文件及异步备份子目录均位于该根目录下；重启恢复保留的异步备份需要保持此路径不变。
+
 ```go
 handler, err := httpapi.NewHandler(engine, httpapi.Options{
     MaxRequestBytes:      8 << 20,
@@ -128,7 +130,7 @@ Go 调用先用 `db.Backup(ctx, "full.etsdb", etsdb.BackupOptions{Chainable: tru
 
 会话从创建起保留一小时，响应通过 `Upload-Expires` 返回到期时间。每个 handler 最多同时保留四个占用暂存空间的上传，最多保留 128 条会话记录。完成恢复后立即释放上传名额，保留会话记录供客户端重试。放弃上传时可用 `DELETE` 释放名额和记录。每个会话的文件大小受 `MaxRestoreBytes` 限制。服务重启后需要重新创建会话。
 
-同步备份和恢复暂存文件位于服务账户的用户缓存目录下的 `etsdb/http-staging/transfer-*`。异步备份使用独立的 `backups/<实例路径摘要>/backup-<ID>` 子目录。启动恢复发现过期备份时会安排后台清理，清理失败按一分钟间隔重试。缺少元数据的目录会在创建满一小时后重新获取文件锁并检查内容，仍缺少元数据时执行清理。若期间已生成有效元数据，则恢复为正常任务。
+同步备份和恢复暂存文件位于服务账户的用户缓存目录下的 `etsdb/http-staging/transfer-*`。如果无法获取用户缓存目录（例如 Linux 环境同时缺少 `XDG_CACHE_HOME` 和 `HOME`），HTTP 暂存目录回退到系统临时目录（`os.TempDir()`）下的 `etsdb/http-staging`，异步备份及元数据也使用该位置。重启后恢复保留的备份要求暂存路径保持一致；系统清理临时目录可能删除这些备份。Linux 服务可将 `XDG_CACHE_HOME` 设置为可写的绝对路径以固定缓存位置。异步备份使用独立的 `backups/<实例路径摘要>/backup-<ID>` 子目录。启动恢复发现过期备份时会安排后台清理，清理失败按一分钟间隔重试。缺少元数据的目录会在创建满一小时后重新获取文件锁并检查内容，仍缺少元数据时执行清理。若期间已生成有效元数据，则恢复为正常任务。
 
 ```sh
 curl --fail -o factory.etsdb http://localhost:8080/etsdb/api/v1/databases/factory/backup

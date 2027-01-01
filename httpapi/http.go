@@ -29,6 +29,10 @@ const PathPrefix = "/etsdb/api/v1/"
 // Hosts own TLS, concurrency limits and timeouts. Identity storage and
 // authorization are host-controlled unless UseBuiltinAuth is selected.
 type Options struct {
+	// StagingDir is the root for HTTP backup/restore files and backup metadata.
+	// A non-empty path is used directly and created if missing; relative paths
+	// are resolved at construction. Empty uses the user cache, then os.TempDir.
+	StagingDir string
 	// UseBuiltinAuth enables Store-backed identities and user management.
 	// It is mutually exclusive with Principal and Authorize. Zero preserves
 	// host-controlled authentication and does not expose user management routes.
@@ -112,7 +116,7 @@ func NewHandler(s etsdb.Store, opts Options) (http.Handler, error) {
 			return nil, err
 		}
 	}
-	stagingDir, err := stagingRoot()
+	stagingDir, err := stagingRoot(opts.StagingDir)
 	if err != nil {
 		return nil, err
 	}

@@ -27,6 +27,8 @@ server := &http.Server{
 
 Optional configuration:
 
+Set `httpapi.Options.StagingDir` to use a custom backup/restore staging root, for example `httpapi.Options{StagingDir: "/var/lib/etsdb-staging"}`. The path is used directly without an `etsdb/http-staging` suffix. Relative paths are resolved against the working directory when the handler is constructed; missing directories are created with mode `0700` (before umask, where supported). An invalid configured path returns an error without falling back. Empty selects the user cache, then the system temporary directory. The standalone service exposes the same setting as `etsdb serve --staging-dir /var/lib/etsdb-staging`. All staging paths described below are relative to this root when configured. Keep it stable across restarts to recover retained async backups.
+
 ```go
 handler, err := httpapi.NewHandler(engine, httpapi.Options{
     MaxRequestBytes:      8 << 20,
@@ -128,7 +130,7 @@ In Go, create a baseline with `db.Backup(ctx, "full.etsdb", etsdb.BackupOptions{
 
 Sessions last one hour from creation; Upload-Expires reports expiry. Each handler permits at most four uploads occupying staging space and 128 session records. Successful restoration releases the upload slot immediately while retaining the record for retries. DELETE abandons an upload and releases its slot and record. Each session is limited by MaxRestoreBytes. Restart requires a new session.
 
-Synchronous backup and restore staging directories use `etsdb/http-staging/transfer-*`. Expired async backups are cleaned in the background after startup, with failed cleanup retried every minute. Directories with missing metadata are rechecked after a one-hour creation grace period. Each recheck reacquires the file lock and rereads metadata before removal. A valid record published during the grace period is recovered as a normal task.
+Synchronous backup and restore staging directories use `etsdb/http-staging/transfer-*`. If the service account has no user cache directory (for example, neither `XDG_CACHE_HOME` nor `HOME` is defined on Linux), HTTP staging falls back to `etsdb/http-staging` under the system temporary directory (`os.TempDir()`). This also applies to async backups and their metadata. Keep the resolved staging path unchanged across restarts to recover retained backups; system temporary-directory cleanup can remove them. On Linux, set `XDG_CACHE_HOME` to a writable absolute path for a stable cache location. Expired async backups are cleaned in the background after startup, with failed cleanup retried every minute. Directories with missing metadata are rechecked after a one-hour creation grace period. Each recheck reacquires the file lock and rereads metadata before removal. A valid record published during the grace period is recovered as a normal task.
 
 ```sh
 curl --fail -o factory.etsdb http://localhost:8080/etsdb/api/v1/databases/factory/backup

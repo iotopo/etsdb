@@ -72,6 +72,7 @@ etsdb serve --data-dir ./data/etsdb --addr 127.0.0.1:8381 --shutdown-timeout 30s
 | --- | --- | --- |
 | `--data-dir` | `./data/etsdb` | Store 数据目录，不存在时自动创建 |
 | `--addr` | `127.0.0.1:8381` | HTTP 监听地址 |
+| `--staging-dir` | 空，自动选择 | HTTP 备份/恢复暂存根目录，直接使用指定路径，不存在时自动创建 |
 | `--shutdown-timeout` | `30s` | 等待 HTTP 请求完成的最长时间，必须大于零 |
 | `--help` | — | 显示服务参数说明 |
 
@@ -92,6 +93,28 @@ curl -H "Authorization: Bearer <TOKEN>" http://127.0.0.1:8381/etsdb/api/v1/healt
 收到 Ctrl+C 或 SIGTERM 后，服务停止接受新连接，等待正在处理的 HTTP 请求完成，然后关闭 Store。超过 `--shutdown-timeout` 后强制关闭 HTTP 连接并返回错误；该超时不限制后续存储清理时间。
 
 默认仅监听本机。当前服务不包含 TLS，远程访问应通过 HTTPS 反向代理接入。建库、写入和查询等完整接口见 [HTTP API 文档](../../docs/http-api.zh-CN.md)。
+
+### HTTP 暂存目录
+
+通过 `--staging-dir` 显式指定暂存根目录，优先于环境变量和默认路径。指定路径直接使用，不追加 `etsdb/http-staging`；相对路径在启动时相对于工作目录解析，不存在时自动创建，创建或访问失败时返回错误。嵌入模式对应 `httpapi.Options.StagingDir`。
+
+```sh
+etsdb serve --data-dir ./data/etsdb --staging-dir /var/lib/etsdb-staging
+```
+
+此时备份/恢复传输文件位于 `/var/lib/etsdb-staging/transfer-*`，异步备份和元数据位于 `/var/lib/etsdb-staging/backups/`。以下缓存目录规则仅在未指定 `--staging-dir` 时生效。
+
+`serve` 使用用户缓存目录下的 `etsdb/http-staging` 保存备份/恢复传输文件，以及保留的异步备份和任务元数据。Linux 默认使用 `$XDG_CACHE_HOME`，未设置时使用 `$HOME/.cache`；无法获取用户缓存目录时回退到系统临时目录。创建 HTTP handler 时即会检查暂存位置，服务账户需要读写权限，并应预留备份/恢复所需磁盘空间。
+
+Linux 服务或容器建议配置固定的可写缓存路径，例如：
+
+```sh
+mkdir -p /var/cache/etsdb
+export XDG_CACHE_HOME=/var/cache/etsdb
+etsdb serve --data-dir ./data/etsdb
+```
+
+目录需由服务账户拥有或具备相应读写权限。使用 systemd 或 Docker 时，在服务或容器配置中设置同一环境变量。上述示例的最终暂存路径为 `/var/cache/etsdb/etsdb/http-staging`。重启后恢复保留的异步备份要求暂存路径保持一致；外部清理缓存或系统临时目录会删除其中的备份文件。具体保留期限、上传会话和清理机制见 [HTTP API 文档](../../docs/http-api.zh-CN.md#gui-管理接口)。
 
 ## 身份认证与角色权限
 

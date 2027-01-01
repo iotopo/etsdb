@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -34,6 +35,8 @@ func testServeLifecycle(t *testing.T, authenticated bool) {
 	out := make(serveOutput, 1)
 	done := make(chan error, 1)
 	args := []string{"serve", "--data-dir", root, "--addr", "127.0.0.1:0"}
+	staging := filepath.Join(t.TempDir(), "staging")
+	args = append(args, "--staging-dir", staging)
 	if authenticated {
 		store, err := etsdb.Create(root, etsdb.Options{})
 		if err != nil {
@@ -80,6 +83,9 @@ func testServeLifecycle(t *testing.T, authenticated bool) {
 		t.Fatal("serve did not start")
 	}
 	client := &http.Client{Timeout: 5 * time.Second}
+	if info, err := os.Stat(staging); err != nil || !info.IsDir() {
+		t.Fatalf("configured staging directory was not created: %v", err)
+	}
 	request := func(method, path, body string, status int) {
 		t.Helper()
 		req, err := http.NewRequestWithContext(t.Context(), method, baseURL+path, strings.NewReader(body))
@@ -154,7 +160,7 @@ func TestServeValidation(t *testing.T) {
 	if err := run(t.Context(), []string{"serve", "--help"}, &help); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(help.String(), "-data-dir") {
+	if !strings.Contains(help.String(), "-data-dir") || !strings.Contains(help.String(), "-staging-dir") {
 		t.Fatalf("missing help: %s", help.String())
 	}
 }

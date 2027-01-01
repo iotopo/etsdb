@@ -21,6 +21,7 @@ func runServe(ctx context.Context, args []string, out io.Writer) (err error) {
 	flags.SetOutput(out)
 	dataDir := flags.String("data-dir", "./data/etsdb", "Store directory (created if missing)")
 	addr := flags.String("addr", "127.0.0.1:8381", "HTTP listen address")
+	stagingDir := flags.String("staging-dir", "", "HTTP backup/restore staging root (default: user cache, then system temporary directory)")
 	shutdownTimeout := flags.Duration("shutdown-timeout", 30*time.Second, "Maximum wait for HTTP requests to finish on shutdown")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -46,7 +47,7 @@ func runServe(ctx context.Context, args []string, out io.Writer) (err error) {
 	// Close storage only after the HTTP server has stopped accepting requests
 	// and its graceful shutdown has finished. Use a fresh context on cancellation.
 	defer func() { err = errors.Join(err, store.Close(context.Background())) }()
-	handler, err := httpapi.NewHandler(store, httpapi.Options{UseBuiltinAuth: true})
+	handler, err := httpapi.NewHandler(store, httpapi.Options{UseBuiltinAuth: true, StagingDir: *stagingDir})
 	if err != nil {
 		return fmt.Errorf("create HTTP handler: %w", err)
 	}

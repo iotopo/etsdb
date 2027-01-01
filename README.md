@@ -210,6 +210,10 @@ The requests above assume a new Store without an initialized administrator. Afte
 
 On interrupt or SIGTERM, the server stops accepting connections, waits up to `--shutdown-timeout` for HTTP requests, then closes the Store. This timeout applies to HTTP shutdown, not storage cleanup. The standalone service does not provide TLS; use an HTTPS reverse proxy for remote access. The existing `backup` and `restore` commands remain available; offline commands require the service using that data directory to be stopped.
 
+The HTTP service, including embedded `httpapi.NewHandler` instances, uses `etsdb/http-staging` under the user cache directory for backup and restore uploads, retained async backup files, and task metadata. On Linux, the cache defaults to `$XDG_CACHE_HOME`, or `$HOME/.cache` when unset; if no user cache directory is available, staging falls back to the system temporary directory. The service account needs read/write access and enough disk space for backups and restores. For Linux deployments, set `XDG_CACHE_HOME` in the service or container environment to a writable absolute path, such as `/var/cache/etsdb` (giving a staging path of `/var/cache/etsdb/etsdb/http-staging`). Keep the staging path unchanged across restarts to recover retained async backups; external cleanup removes those backup files. Ordinary reads, writes, and queries do not use this directory, but handler initialization checks it. See the [HTTP API documentation](docs/http-api.md#gui-management-api) for cleanup and retention rules.
+
+Set `etsdb serve --staging-dir /var/lib/etsdb-staging`, or `httpapi.Options{StagingDir: "/var/lib/etsdb-staging"}` in embedded mode, to override these defaults. The configured root is used directly without an `etsdb/http-staging` suffix. Relative paths are resolved when the handler is constructed; missing directories are created, and invalid paths return errors. See the [CLI guide](cmd/etsdb/README.md#http-暂存目录) for deployment examples.
+
 ## Data model
 
 ```text
